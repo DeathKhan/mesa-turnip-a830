@@ -16,6 +16,7 @@
 #include "ir3_shader.h"
 
 #include "nir_builtin_builder.h"
+#include "ir3_nir_ssbo_byte_offset.h"
 
 /* For use by binning_pass shaders, where const_state is const, but expected
  * to be already set up when we compiled the corresponding non-binning variant
@@ -234,6 +235,21 @@ ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
    return true;
 }
 
+/* Selected only for the opt-in fragment experiment. All other stages use
+ * the original callback, so compute/task/mesh vector widths stay unchanged.
+ */
+static bool
+ir3_nir_should_vectorize_material_mem(unsigned align_mul, unsigned align_offset,
+                                     unsigned bit_size, unsigned num_components,
+                                     int64_t hole_size, nir_intrinsic_instr *low,
+                                     nir_intrinsic_instr *high, void *data)
+{
+   if (low->intrinsic == nir_intrinsic_load_ssbo && num_components > 3)
+      return false;
+   return ir3_nir_should_vectorize_mem(align_mul, align_offset, bit_size,
+                                      num_components, hole_size, low, high, data);
+}
+
 static unsigned
 ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
 {
@@ -297,6 +313,10 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
       this_progress;                                                           \
    })
 
+/* nx2android IR3_X_HALFSPILL: no CSE for the no-CSE retry (tu_shader_create) */
+static _Thread_local bool ir3_x_nocse;
+void ir3_x_nocse_set(bool on) { ir3_x_nocse = on; }
+
 bool
 ir3_optimize_loop(struct ir3_compiler *compiler,
                   struct ir3_optimize_options *options, nir_shader *s)
@@ -319,7 +339,7 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
       progress |= OPT(s, nir_opt_copy_prop);
       progress |= OPT(s, nir_opt_deref);
       progress |= OPT(s, nir_opt_dce);
-      progress |= OPT(s, nir_opt_cse);
+      if (!ir3_x_nocse) progress |= OPT(s, nir_opt_cse);
 
       progress |= OPT(s, nir_opt_find_array_copies);
       progress |= OPT(s, nir_opt_copy_prop_vars);
@@ -748,6 +768,61 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
       nir_metadata_control_flow, NULL);
 }
 
+/* Sampling a cube map with a direction that has no defined face projection
+ * (a NaN component, the zero vector, or more than one infinite component)
+ * can hang the GPU. Such directions give undefined results, so replace NaN
+ * with zero, clamp to finite values and turn the zero vector into +Z.
+ */
+static bool
+ir3_nir_lower_cube_coord_cb(struct nir_builder *b, nir_tex_instr *tex,
+                            void *_data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
+      return false;
+
+   int src_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (src_idx < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = tex->src[src_idx].src.ssa;
+   unsigned bit_size = coord->bit_size;
+   nir_def *dir = nir_trim_vector(b, coord, 3);
+   nir_def *max = nir_imm_floatN_t(b, bit_size == 16 ? 65504.0 : FLT_MAX,
+                                   bit_size);
+
+   dir = nir_bcsel(b, nir_fisnan(b, dir), nir_imm_zero(b, 3, bit_size), dir);
+   dir = nir_fclamp(b, dir, nir_fneg(b, max), max);
+
+   nir_def *abs = nir_fabs(b, dir);
+   nir_def *major = nir_fmax(b, nir_fmax(b, nir_channel(b, abs, 0),
+                                         nir_channel(b, abs, 1)),
+                             nir_channel(b, abs, 2));
+   nir_def *z = nir_bcsel(b, nir_feq_imm(b, major, 0.0),
+                          nir_imm_floatN_t(b, 1.0, bit_size),
+                          nir_channel(b, dir, 2));
+
+   nir_def *comps[4] = {
+      nir_channel(b, dir, 0),
+      nir_channel(b, dir, 1),
+      z,
+   };
+   if (coord->num_components > 3)
+      comps[3] = nir_channel(b, coord, 3);
+
+   nir_src_rewrite(&tex->src[src_idx].src,
+                   nir_vec(b, comps, coord->num_components));
+   return true;
+}
+
+static bool
+ir3_nir_lower_cube_coord(nir_shader *shader)
+{
+   return nir_shader_tex_pass(shader, ir3_nir_lower_cube_coord_cb,
+                              nir_metadata_control_flow, NULL);
+}
+
 void
 ir3_finalize_nir(struct ir3_compiler *compiler,
                  const struct ir3_shader_nir_options *options,
@@ -818,6 +893,9 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
    NIR_PASS(_, s, ir3_nir_lower_sparse_residency);
    NIR_PASS(_, s, ir3_nir_min_lod_workaround);
 
+   if (compiler->info->props.cube_coord_hang_quirk)
+      NIR_PASS(_, s, ir3_nir_lower_cube_coord);
+
    /* for opencl kernels, TPL1_MODE_CNTL should be configured for
     * isammode=CL and .arraycoordroundmode = ROUND_NEAREST_EVEN,
     * as opposed to gl/vk compute shaders which follow GL rules:
@@ -853,6 +931,29 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
    /* Remove unused components from IO loads. */
    progress |= OPT(s, nir_opt_shrink_vectors, true);
 
+   if (OPT(s, ir3_nir_reassoc_isub)) {
+      OPT(s, nir_opt_constant_folding);
+      OPT(s, nir_opt_algebraic);
+      OPT(s, nir_opt_cse);
+      progress = true;
+   }
+
+   /* Keep the exact address rewrite and its width policy in one option.
+    * The option's canonical startup value also participates in cache keys.
+    */
+   const bool material_vectorize = s->info.stage == MESA_SHADER_FRAGMENT &&
+      ir3_x_material_vectorize_enabled();
+   if (material_vectorize && OPT(s, ir3_nir_ssbo_byte_offset)) {
+      bool p;
+      do {
+         p = OPT(s, nir_opt_algebraic);
+         p |= OPT(s, nir_opt_constant_folding);
+         p |= OPT(s, nir_opt_cse);
+         p |= OPT(s, nir_opt_dce);
+      } while (p);
+      progress = true;
+   }
+
    /* Do load/store vectorization after the first opt loop to give us a chance
     * to optimize lowered SSBO pointers. Without the first opt loop every
     * SSBO load/store with a different pointer looks like it has a different
@@ -861,7 +962,8 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
    nir_load_store_vectorize_options vectorize_opts = {
       .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared |
                nir_var_uniform | nir_var_mem_global | nir_var_shader_temp,
-      .callback = ir3_nir_should_vectorize_mem,
+      .callback = material_vectorize ? ir3_nir_should_vectorize_material_mem
+                                     : ir3_nir_should_vectorize_mem,
       .robust_modes = options->robust_modes,
       .cb_data = compiler,
    };
@@ -1030,6 +1132,222 @@ ir3_nir_lower_io(nir_shader *s)
 /**
  * Late passes that need to be done after pscreen->finalize_nir()
  */
+
+static bool
+is_iand_same_base(nir_def *cand, nir_def *base, uint32_t *out_mask)
+{
+   if (nir_def_instr(cand)->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(cand));
+   if (a->op != nir_op_iand || a->def.bit_size != 32)
+      return false;
+   for (int i = 0; i < 2; i++) {
+      if (a->src[i].src.ssa == base && nir_src_is_const(a->src[1 - i].src)) {
+         *out_mask = nir_src_as_uint(a->src[1 - i].src);
+         return true;
+      }
+   }
+   return false;
+}
+
+static nir_def *
+peel_ineg(nir_def *v)
+{
+   if (nir_def_instr(v)->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(v));
+   if (a->op == nir_op_ineg && a->def.bit_size == 32 && a->def.num_components == 1)
+      return a->src[0].src.ssa;
+   return NULL;
+}
+
+static bool
+known_small_u32(nir_def *v, uint32_t *max_val)
+{
+   if (nir_def_instr(v)->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(nir_def_instr(v));
+   if (a->op == nir_op_iand && a->def.bit_size == 32) {
+      for (int i = 0; i < 2; i++) {
+         if (nir_src_is_const(a->src[i].src)) {
+            *max_val = nir_src_as_uint(a->src[i].src);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+reassoc_isub_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+
+   /* Convert ishr(x, sh) -> ushr(x, sh) when x is provably non-negative (bit 31 == 0) */
+   if (alu->op == nir_op_ishr && nir_src_is_const(alu->src[1].src)) {
+      nir_def *v = alu->src[0].src.ssa;
+      uint32_t max_v = 0;
+      if (known_small_u32(v, &max_v) && max_v <= 0x7fffffffu) {
+         nir_def *res = nir_ushr(b, v, alu->src[1].src.ssa);
+         nir_def_replace(&alu->def, res);
+         return true;
+      }
+      if (nir_def_instr(v)->type == nir_instr_type_alu) {
+         nir_alu_instr *va = nir_instr_as_alu(nir_def_instr(v));
+         if (va->op == nir_op_iadd && va->def.num_components == 1) {
+            for (int i = 0; i < 2; i++) {
+               if (nir_src_is_const(va->src[i].src)) {
+                  uint32_t k = nir_src_as_uint(va->src[i].src);
+                  uint32_t max_o = 0;
+                  if (known_small_u32(va->src[1 - i].src.ssa, &max_o) &&
+                      (uint64_t)max_o + (uint64_t)k <= 0x7fffffffull) {
+                     nir_def *res = nir_ushr(b, v, alu->src[1].src.ssa);
+                     nir_def_replace(&alu->def, res);
+                     return true;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* Fold ushr(iadd(small_x, K), sh) -> iadd(ushr(small_x, sh), K >> sh)
+    * when (K & ((1<<sh)-1)) == 0 and small_x + K cannot wrap 32 bits. */
+   if (alu->op == nir_op_ushr && nir_src_is_const(alu->src[1].src)) {
+      uint32_t sh = nir_src_as_uint(alu->src[1].src) & 31u;
+      nir_def *v = alu->src[0].src.ssa;
+      if (sh > 0 && nir_def_instr(v)->type == nir_instr_type_alu) {
+         nir_alu_instr *va = nir_instr_as_alu(nir_def_instr(v));
+         if (va->op == nir_op_iadd && va->def.num_components == 1) {
+            for (int i = 0; i < 2; i++) {
+               if (nir_src_is_const(va->src[i].src)) {
+                  uint32_t k = nir_src_as_uint(va->src[i].src);
+                  nir_def *other = va->src[1 - i].src.ssa;
+                  uint32_t max_o = 0;
+                  if ((k & ((1u << sh) - 1u)) == 0 &&
+                      known_small_u32(other, &max_o) &&
+                      (uint64_t)max_o + (uint64_t)k <= 0xffffffffull) {
+                     nir_def *res = nir_iadd_imm(b, nir_ushr_imm(b, other, sh), k >> sh);
+                     nir_def_replace(&alu->def, res);
+                     return true;
+                  }
+               }
+            }
+         }
+      }
+      return false;
+   }
+
+   /* Handle both isub(lhs, rhs) and iadd(lhs, ineg(rhs)) */
+   nir_def *lhs = NULL, *rhs = NULL;
+   if (alu->op == nir_op_isub) {
+      lhs = alu->src[0].src.ssa;
+      rhs = alu->src[1].src.ssa;
+   } else if (alu->op == nir_op_iadd) {
+      nir_def *n1 = peel_ineg(alu->src[1].src.ssa);
+      nir_def *n0 = peel_ineg(alu->src[0].src.ssa);
+      if (n1) {
+         lhs = alu->src[0].src.ssa;
+         rhs = n1;
+      } else if (n0) {
+         lhs = alu->src[1].src.ssa;
+         rhs = n0;
+      } else {
+         return false;
+      }
+   } else {
+      return false;
+   }
+
+   if (lhs->num_components != 1 || rhs->num_components != 1)
+      return false;
+
+   /* 1. a - (a & mask) == a & ~mask */
+   uint32_t mask = 0;
+   if (is_iand_same_base(rhs, lhs, &mask)) {
+      /* UBO byte offsets retain their sub-vec4 component bits. */
+      uint32_t keep = ~mask;
+      nir_def *res = nir_iand_imm(b, lhs, keep);
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   if (nir_def_instr(lhs)->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *la = nir_instr_as_alu(nir_def_instr(lhs));
+
+   /* 2. (a + c) - (a & mask) == (a & ~mask) + c */
+   if (la->op == nir_op_iadd && la->def.num_components == 1) {
+      nir_def *a = la->src[0].src.ssa;
+      nir_def *c = la->src[1].src.ssa;
+      if (a->num_components == 1 && c->num_components == 1) {
+         if (is_iand_same_base(rhs, a, &mask)) {
+            uint32_t keep = ~mask;
+            nir_def *res = nir_iadd(b, nir_iand_imm(b, a, keep), c);
+            nir_def_replace(&alu->def, res);
+            return true;
+         }
+         if (is_iand_same_base(rhs, c, &mask)) {
+            uint32_t keep = ~mask;
+            nir_def *res = nir_iadd(b, nir_iand_imm(b, c, keep), a);
+            nir_def_replace(&alu->def, res);
+            return true;
+         }
+         if (nir_src_is_const(la->src[1].src)) {
+            nir_def *res = nir_iadd(b, nir_isub(b, a, rhs), c);
+            nir_def_replace(&alu->def, res);
+            return true;
+         }
+         if (nir_src_is_const(la->src[0].src)) {
+            nir_def *res = nir_iadd(b, nir_isub(b, c, rhs), a);
+            nir_def_replace(&alu->def, res);
+            return true;
+         }
+      }
+   }
+
+   /* 3. (K + x + y) - rhs -> ((x + y) - rhs) + K */
+   if (la->op == nir_op_iadd3 && la->def.num_components == 1) {
+      for (int i = 0; i < 3; i++) {
+         if (nir_src_is_const(la->src[i].src)) {
+            nir_def *k = la->src[i].src.ssa;
+            nir_def *x = la->src[(i + 1) % 3].src.ssa;
+            nir_def *y = la->src[(i + 2) % 3].src.ssa;
+            if (x->num_components == 1 && y->num_components == 1) {
+               nir_def *res = nir_iadd(b, nir_isub(b, nir_iadd(b, x, y), rhs), k);
+               nir_def_replace(&alu->def, res);
+               return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+bool
+ir3_nir_reassoc_isub(nir_shader *s)
+{
+   static int en = -1;
+   if (en < 0) {
+      const char *e = getenv("IR3_X_SSBO_FOLD");
+      en = e && atoi(e) > 0;
+   }
+   if (!en)
+      return false;
+   bool p = false;
+   while (nir_shader_instructions_pass(s, reassoc_isub_instr,
+                                       nir_metadata_control_flow, NULL))
+      p = true;
+   return p;
+}
+
 void
 ir3_nir_post_finalize(struct ir3_shader *shader)
 {
@@ -1094,6 +1412,9 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
        * it here. Beyond this point nir_intrinsic_load_subgroup_size will return
        * the "real" subgroup size.
        */
+      if (shader->options.api_wavesize == IR3_HALF_ONLY)
+         OPT(s, ir3_nir_lower_half_subgroups);
+
       unsigned subgroup_size = 0, max_subgroup_size = 0;
       ir3_shader_get_subgroup_size(compiler, &shader->options, s->info.stage,
                                    &subgroup_size, &max_subgroup_size);
@@ -1694,8 +2015,27 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
     * have to lower the preamble after UBO lowering so that UBO lowering can
     * insert instructions in the preamble to push UBOs.
     */
+   /* nx2android x_auto_preamble (ir3_shader.h): a graphics preamble runs again for every draw whose state changed; it is kept
+    * only where it hoists enough work. The binning variant follows its main variant, whose constant layout it shares.
+    */
+   if (so->shader_options.x_auto_preamble && so->compiler->has_preamble &&
+       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE) && !so->shader_options.no_preamble) {
+      bool drop;
+      if (so->binning_pass)
+         drop = so->nonbinning->shader_options.no_preamble;
+      else {
+         /* small in itself and small next to the shader: what each invocation does again without it */
+         unsigned pre = ir3_x_preamble_trial(s, so);
+         drop = pre < ir3_x_preamble_min() && pre * 100 <= ir3_x_preamble_pct() * ir3_x_shader_work(s);
+      }
+      if (drop) {
+         so->shader_options.no_preamble = true;
+         so->shader_options.no_imm_const = true;
+      }
+   }
+
    if (so->compiler->has_preamble &&
-       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE))
+       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE) && !so->shader_options.no_preamble)
       progress |= OPT(s, ir3_nir_opt_preamble, so);
 
    if (so->compiler->info->props.load_shader_consts_via_preamble)
@@ -1717,7 +2057,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
    progress |= OPT(s, ir3_nir_lower_ubo_loads, so);
 
    if (so->compiler->gen >= 7 &&
-       !(ir3_shader_debug & (IR3_DBG_NOPREAMBLE | IR3_DBG_NODESCPREFETCH)))
+       !(ir3_shader_debug & (IR3_DBG_NOPREAMBLE | IR3_DBG_NODESCPREFETCH)) && !so->shader_options.no_preamble)
       progress |= OPT(s, ir3_nir_opt_prefetch_descriptors, so);
 
    if (so->shader_options.push_consts_type == IR3_PUSH_CONSTS_SHARED_PREAMBLE)
@@ -1794,7 +2134,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
       OPT(s, nir_opt_constant_folding);
       OPT(s, nir_opt_copy_prop);
       OPT(s, nir_opt_dce);
-      OPT(s, nir_opt_cse);
+      if (!ir3_x_nocse) OPT(s, nir_opt_cse);
    }
 
    OPT(s, nir_opt_sink, nir_move_const_undef);

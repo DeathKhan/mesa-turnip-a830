@@ -92,6 +92,234 @@
    (MAX_DYNAMIC_UNIFORM_BUFFERS + 2 * MAX_DYNAMIC_STORAGE_BUFFERS) *         \
    FDL6_TEX_CONST_DWORDS
 
+/* (nx2android) Fixed dynamic-descriptor slots: every set owns
+ * TU_X_DYN_SLOT_DESCS descriptors of the reserved set at set * slot, so a
+ * shader compiled against a layout with NULL earlier sets (independent
+ * sets, pipeline libraries) knows its offsets at compile time and never
+ * takes the dynamic-offsets driver UBO path.  TU_X_DYN_SLOTS=0 turns it off.
+ */
+#define TU_X_DYN_SLOT_DESCS 16
+#define TU_X_DYN_SLOT_BYTES (TU_X_DYN_SLOT_DESCS * 4 * FDL6_TEX_CONST_DWORDS)
+#ifdef __cplusplus
+extern "C" {
+#endif
+PUBLIC unsigned tu_x_dyn_slots(void);
+/* 1: a geometry shader's memory writes run once per primitive (ir3_nir_lower_gs,
+ * lower_gs_writes_once), so an application needs no claim of its own to keep
+ * them from repeating; 0 with TU_X_GS_STORES_ALL=1.
+ */
+PUBLIC unsigned tu_x_gs_once(void);
+/* TU_X_DRAWID_DESC=1 (read once): a graphics shader reads its dynamic
+ * descriptors at "slot + draw number * TU_X_DYN_AREA_DESCS", so the draws of
+ * one multi-draw (CP_DRAW_INDIRECT_MULTI gives each its number) can have
+ * different uniform and storage buffers: the dynamic descriptors of draw n
+ * are the n-th area of the upload. A plain draw is draw 0, as before. The
+ * number reaches the fragment shader as a flat varying (VARYING_SLOT_VAR31),
+ * through a geometry shader where there is one. Sets up to
+ * TU_X_DYN_AREA_SETS - 1 only.
+ */
+#define TU_X_DYN_AREA_SETS 4
+#define TU_X_DYN_AREA_DESCS (TU_X_DYN_AREA_SETS * TU_X_DYN_SLOT_DESCS)
+PUBLIC unsigned tu_x_drawid_desc(void);
+/* Uniform buffers by GPU address, as NVN binds them: each entry replaces the
+ * dynamic uniform buffer descriptor of `binding` in the set bound at `set`
+ * of the graphics bind point with (iova, range). Nothing is allocated or
+ * copied here; the next draw uploads the dynamic descriptors once. A later
+ * vkCmdBindDescriptorSets of that set puts the set's own descriptors back, so
+ * the caller sends its buffers again after it. Needs the fixed dynamic slots
+ * (tu_x_dyn_slots() != 0).
+ */
+/* TU_X_UBO_STATE=1 (the environment; with it the shaders differ, so it is in
+ * the cache UUID): a dynamic uniform buffer is not read through the bindless
+ * dynamic descriptors but through the stage's own uniform buffer state, one
+ * entry of base and size that CP_LOAD_STATE6 sets (as the driver's parameter
+ * buffers are). tu_x_dyn_ubos then keeps the addresses per set and binding,
+ * and a draw whose buffers moved writes five words a buffer and stage into
+ * the draw stream: no descriptor area, no new bindless base. It is what NVN's
+ * BindUniformBuffer is on its GPU, and the form a draw's packets must have to
+ * be written before the driver sees the draw.
+ */
+#define TU_X_UBO_DRAW_STATE 32 /* late group, requires GPUs with 64 groups */
+#define TU_X_UBO_SLOTS 16      /* by-address buffers a shader stage can have, of each kind below */
+/* Which register of the API the host translates (NVN's uniform buffer
+ * bindings, 0-15 a stage) each dynamic uniform buffer binding of a set
+ * layout is: chained to VkDescriptorSetLayoutCreateInfo. Such a binding's
+ * index in the stage's uniform buffer state is then 1 + its register,
+ * whatever the shader: a bind of a register is one state entry, written
+ * without knowing the program (tu_x_enc_draw). The other dynamic uniform
+ * buffers of a set follow, from 1 + TU_X_UBO_SLOTS, by their rank.
+ */
+#define TU_X_STYPE_UBO_REGS 1000990001
+struct tu_x_ubo_regs {
+   VkStructureType sType;
+   const void *pNext;
+   uint32_t n;
+   uint8_t binding[32];
+   uint8_t reg[32];
+};
+#define TU_X_UBO_BINDINGS 64   /* bindings of a set that can be one */
+#define TU_X_UBO_MARK 0x7e     /* (tu_shader.cc: in place of the set, in a resource index) */
+PUBLIC unsigned tu_x_ubo_state(void);
+struct tu_x_ubo {
+   uint64_t iova;
+   uint32_t binding;
+   uint32_t range;
+};
+PUBLIC void tu_x_dyn_ubos(VkCommandBuffer cb, uint32_t set, uint32_t count,
+                          const struct tu_x_ubo *ubos);
+/* Graphics descriptor bind for immutable native stage sets. Arguments obey
+ * vkCmdBindDescriptorSets requirements. The caller guarantees descriptor-set
+ * contents have not changed since their last bind; a same-handle descriptor
+ * update requires a canonical bind first. By-address UBO overrides are reset
+ * as in a canonical bind, so tu_x_dyn_ubos / tu_x_draw must follow when used.
+ * Returns 1 after an address-only bind, or 0 after a complete canonical bind
+ * when the fast-path conditions do not hold. Both return values perform the
+ * bind: never retry it. Descriptor uploads and deferred draw-state groups are
+ * unchanged. This entry point neither retains arguments nor submits work.
+ */
+PUBLIC uint32_t tu_x_bind_offsets(VkCommandBuffer cb, VkPipelineLayout layout,
+                                 uint32_t first_set, uint32_t set_count,
+                                 const VkDescriptorSet *sets,
+                                 uint32_t offset_count, const uint32_t *offsets);
+/* A draw as NVN makes it: what changed since the draw before is the uniform
+ * buffers (GPU addresses, per set, as tu_x_dyn_ubos takes them), the vertex
+ * buffers, the index buffer and the draw's range. The pipeline, the sets and
+ * the dynamic state are the ones bound. One entry instead of the binds and
+ * the draw call; `size` is sizeof(struct tu_x_draw), checked.
+ */
+struct tu_x_draw {
+   uint32_t size;
+   uint32_t n_sets;
+   struct {
+      uint32_t set, n;
+      struct tu_x_ubo e[16];
+   } u[3];
+   uint32_t n_vb, indexed;
+   struct {
+      VkBuffer buf;
+      VkDeviceSize off;
+      uint32_t binding, pad;
+   } vb[4];
+   VkBuffer ib;
+   VkDeviceSize ib_off;
+   uint32_t index_type; /* VkIndexType */
+   uint32_t count, instances, first;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+};
+PUBLIC void tu_x_draw(VkCommandBuffer cb, const struct tu_x_draw *d);
+/* A draw's own packets, written before the driver sees the draw (with
+ * TU_X_UBO_STATE; NVN's recorded commands are the GPU's own, and this is
+ * the same for the Adreno): the uniform buffers that moved, as the stage's
+ * state entries; the vertex buffers that moved; the draw's base vertex and
+ * instance; the draw. Nothing in them refers to a command buffer, so a
+ * thread that records NVN commands can write them into memory the GPU
+ * reads (tu_x_enc_draw, a pure function of its arguments), and a command
+ * buffer later calls a run of them where the draw before left the
+ * pipeline and every other state bound. tu_x_words merges these deltas into
+ * complete draw states so skipped draws cannot discard inherited bindings.
+ */
+struct tu_x_enc {
+   uint32_t n_ubo;
+   struct {
+      uint8_t stage;   /* 0 vertex, 1 fragment, 2 geometry */
+      uint8_t idx;     /* its index in the stage's uniform buffer state:
+                        * 1 + its rank among the set's dynamic uniform
+                        * buffers by binding number */
+      uint16_t pad;
+      uint32_t range;
+      uint64_t iova;
+   } ubo[32];
+   uint32_t n_vb;
+   struct {
+      uint32_t binding, pad;
+      uint64_t iova, size;
+   } vb[8];
+   uint32_t topology;     /* VkPrimitiveTopology */
+   uint32_t gs;           /* the program has a geometry stage */
+   uint32_t indexed;
+   uint32_t index_type;   /* VkIndexType */
+   uint64_t index_iova;
+   uint32_t max_index_count;
+   uint32_t count, instances, first;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+};
+/* -> the words written at dst (GPU address iova), 0 when cap is too small
+ * or the draw cannot be written this way
+ */
+PUBLIC uint32_t tu_x_enc_draw(VkDevice device, uint32_t *dst, uint32_t cap,
+                              uint64_t iova, const struct tu_x_enc *e);
+/* Prototype limitation: opaque GPU-address runs cannot supply the CPU shadow
+ * needed to merge incremental bindings into complete draw states. This entry
+ * returns false without changing any state; callers must use tu_x_words or
+ * issue the draw through the ordinary path.
+ */
+PUBLIC bool tu_x_run(VkCommandBuffer cb, uint64_t iova, uint32_t dwords,
+                     uint32_t ndraws);
+/* Accepts the encoder's packets kept in CPU memory. ndraws is 0 for a
+ * bind-only prefix or 1 for one complete draw; other values are refused.
+ * Binding deltas are merged into a complete late draw-state snapshot and the
+ * original draw packet is copied. The input needs no GPU address of its own.
+ */
+/* init_at: where in them the draw's first word is (its geometry stage bit
+ * is the bound program's to say, which whoever wrote them may not have
+ * known); >= dwords: left as written.
+ */
+PUBLIC bool tu_x_words(VkCommandBuffer cb, const uint32_t *words,
+                       uint32_t dwords, uint32_t ndraws, uint32_t init_at);
+/* The command words recorded into a command buffer so far: its main, draw
+ * and state streams. For measuring what a sequence of calls costs the
+ * GPU's command processor.
+ */
+PUBLIC uint64_t tu_x_cmd_dwords(VkCommandBuffer cb);
+
+/* Retained immediate graphics chunks, A8xx/sysmem/bindless prototype.
+ * Begin diverts fresh command/constant arenas and returns NULL without effects
+ * when ineligible. The caller records only state and direct graphics draws,
+ * pins all pipelines, shader code, nonzero descriptor sets and referenced
+ * resources, and keys reuse by inherited state and resource generations.
+ * Set zero is inherited from `table` on every execution and must be non-NULL
+ * when used. Set zero must not contain dynamic buffers or inline uniforms;
+ * shaders which bake bindless base addresses into constants cannot be cached.
+ * End always restores the command buffer and executes the capture once:
+ * 1 = reusable, 0 = temporary (still retain through its submission fence),
+ * -1 = command buffer error. Execute returns 0 without effects on incompatible
+ * entry/renderpass state, 1 on success, -1 on allocation failure. After either
+ * call the caller must fully rebind its canonical state before ordinary draws.
+ * Active occlusion queries are supported: BeginQuery/EndQuery and reset/copy
+ * operations remain outside capture. Reuse requires the same active-query
+ * boolean because it affects early/late Z state. Query addresses and snapshots
+ * are never retained. Other active query types remain unsupported.
+ * There is no nested capture. Destroy only after every referencing submission
+ * has completed, including the initial End submission, and no recorded command
+ * buffer referencing it will be submitted again. Resetting the source
+ * command buffer does not invalidate a chunk. No resource ownership transfers.
+ */
+/* Cheap command-buffer-state preflight; no command or allocation effects.
+ * DM_VK_NATIVE_CACHE enables power-of-two eligibility reason counters. */
+PUBLIC int tu_x_chunk_supported(VkCommandBuffer cb);
+PUBLIC void *tu_x_chunk_begin(VkCommandBuffer cb);
+PUBLIC int tu_x_chunk_end(VkCommandBuffer cb, void *chunk, VkDescriptorSet table);
+PUBLIC int tu_x_chunk_execute(VkCommandBuffer cb, void *chunk, VkDescriptorSet table);
+PUBLIC uint64_t tu_x_chunk_bytes(void *chunk);
+PUBLIC void tu_x_chunk_destroy(VkDevice device, void *chunk);
+
+/* TU_X_STORES_EARLYZ=1: a fragment shader that stores to memory keeps early
+ * depth and LRZ (decided at the draw, so cached shaders follow it too). For
+ * applications whose only fragment stores are bookkeeping that hidden pixels
+ * need not do, as nx2android's texture pool read marks. */
+bool tu_x_lazy_safe(void);   /* safe-constlen variants compiled at their first link (tu_device.cc) */
+bool tu_x_gfx_no_preamble(void);   /* graphics shaders without a preamble (tu_device.cc) */
+bool tu_x_gfx_auto_preamble(void);   /* ... unless it hoists enough work (tu_device.cc) */
+bool tu_x_stores_earlyz(void);
+/* nx2android TU_X_SYSLRZ / TU_X_SYSLRZ_FB / TU_X_LRZ_CNTL_RESET / TU_X_STENCIL_TOGGLE (tu_lrz.cc, tu_cmd_buffer.cc) */
+int tu_x_env_int(const char *name, int def);
+bool tu_x_syslrz(void);   /* slot size in bytes, 0 when off */
+#ifdef __cplusplus
+}
+#endif
+
 #define TU_MAX_VIS_STREAMS 4
 
 /* With dynamic rendering, input attachment indices are shifted by 1 and
@@ -160,6 +388,8 @@ enum tu_predicate_bit {
    TU_PREDICATE_SUBSAMPLED_NO_FAST_STORE = 7,
    TU_PREDICATE_NON_SUBSAMPLED_FAST_STORE = 8,
    TU_PREDICATE_NON_SUBSAMPLED_NO_FAST_STORE = 9,
+   TU_PREDICATE_MESH_TASK = 10,
+   TU_PREDICATE_MESH = 11,
 };
 
 /* Onchip timestamp register layout. */

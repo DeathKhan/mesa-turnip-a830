@@ -14,6 +14,7 @@
 
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
+#include "tu_mesh.h"
 #include "tu_suballoc.h"
 
 struct tu_inline_ubo
@@ -24,6 +25,9 @@ struct tu_inline_ubo
 
    /* If true, push the base address instead */
    bool push_address;
+
+   /* Push the mesh shading ring address instead of descriptor data */
+   bool mesh_ring;
 
    /* Push it to this location in the const file, in vec4s */
    unsigned const_offset_vec4;
@@ -49,7 +53,7 @@ struct tu_const_state
    struct tu_push_constant_range push_consts;
    uint32_t dynamic_offset_loc;
    unsigned num_inline_ubos;
-   struct tu_inline_ubo ubos[MAX_INLINE_UBOS];
+   struct tu_inline_ubo ubos[MAX_INLINE_UBOS + 1];
    uint32_t num_bindless_base_addresses;
    uint32_t bindless_base_const_offset_vec4;
 
@@ -57,6 +61,15 @@ struct tu_const_state
    struct ir3_driver_ubo dynamic_offsets_ubo;
    struct ir3_driver_ubo inline_uniforms_ubo;
    struct ir3_driver_ubo bindless_base_addrs_ubo;
+
+   /* TU_X_UBO_STATE: the stage's by-address uniform buffers, each with the
+    * index it has in the stage's uniform buffer state (-1: never loaded)
+    */
+   unsigned num_x_ubos;
+   struct {
+      struct ir3_driver_ubo ubo;
+      uint8_t set, binding;
+   } x_ubos[2 * TU_X_UBO_SLOTS];
 };
 
 struct tu_shader
@@ -66,6 +79,13 @@ struct tu_shader
    const struct ir3_shader_variant *variant;
    const struct ir3_shader_variant *safe_const_variant;
 
+   /* nx2android's firmware mesh path (tu_shader_create): a firmware mesh / task kernel (entry point dm_fwmesh), the pass-through
+    * vertex stage of a firmware mesh draw (dm_fwmesh_vs)
+    */
+   bool fwmesh_kernel;
+   bool fwmesh_vs;
+   int x_drawid_in_base;   /* TU_X_DRAWID_DESC: the input the draw number arrives in (fragment, geometry), -1 none yet */
+
    struct tu_suballoc_bo bo;
    struct tu_cs cs;
    struct tu_bo *pvtmem_bo;
@@ -74,6 +94,22 @@ struct tu_shader
    struct tu_draw_state safe_const_state;
    struct tu_draw_state binning_state;
    struct tu_draw_state safe_const_binning_state;
+
+   /* nx2android: the safe-constlen variant compiled at the first link that picks it (tu_shader_get_safe_variant), not with
+    * the shader. safe_pending: a variant over the safe constlen whose safe variant is not compiled yet; safe_nir /
+    * safe_nir_size: its NIR as ir3 took it (nir_serialize, also kept in the pipeline cache), safe_options its ir3 options;
+    * safe_bo / safe_cs / safe_pvtmem_bo: where the safe variant's code and draw states go. safe_lock guards all of them and
+    * safe_const_variant / safe_const_state / safe_const_binning_state while they are made
+    */
+   bool safe_pending;
+   void *safe_nir;
+   uint32_t safe_nir_size;
+   struct ir3_shader_options safe_options;
+   simple_mtx_t safe_lock;
+   bool safe_bo_used;
+   struct tu_suballoc_bo safe_bo;
+   struct tu_cs safe_cs;
+   struct tu_bo *safe_pvtmem_bo;
 
    struct tu_const_state const_state;
    uint32_t view_mask;
@@ -123,8 +159,15 @@ struct tu_shader
           */
          bool read_only_input_attachments;
       } fs;
+
+      /* Mesh and task shaders compiled to compute. */
+      struct tu_mesh_state mesh;
    };
 };
+
+/* nx2android: the shader's safe-constlen variant, compiled and uploaded now if it is pending (TU_X_LAZY_SAFE); NULL if it has none */
+const struct ir3_shader_variant *
+tu_shader_get_safe_variant(struct tu_device *dev, struct tu_shader *shader);
 
 struct tu_shader_key {
    unsigned multiview_mask;
@@ -154,6 +197,7 @@ struct tu_shader_key {
  */
 struct tu_shader_info {
    bool per_layer_viewport;
+   struct tu_mesh_state mesh;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
@@ -270,6 +314,9 @@ tu_init_empty_shaders(struct tu_device *device);
 
 void
 tu_destroy_empty_shaders(struct tu_device *device);
+
+VkResult
+tu_init_mesh_shading(struct tu_device *device);
 
 void
 tu_shader_destroy(struct tu_device *dev,

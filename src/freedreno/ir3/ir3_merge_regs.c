@@ -133,6 +133,12 @@ chase_copies(struct def_value value)
 struct merge_def {
    struct ir3_register *reg;
    unsigned offset;
+   /* (nx2android) reg->instr->block and reg->name, kept here so the
+    * interference loop's first test reads only the stack array
+    */
+   const struct ir3_block *block;
+   unsigned name;
+   unsigned size;   /* reg_size(reg) */
 };
 
 static bool
@@ -140,8 +146,8 @@ can_skip_interference(const struct merge_def *a, const struct merge_def *b)
 {
    unsigned a_start = a->offset;
    unsigned b_start = b->offset;
-   unsigned a_end = a_start + reg_size(a->reg);
-   unsigned b_end = b_start + reg_size(b->reg);
+   unsigned a_end = a_start + a->size;
+   unsigned b_end = b_start + b->size;
 
    /* Registers that don't overlap never interfere */
    if (a_end <= b_start || b_end <= a_start)
@@ -290,7 +296,25 @@ merge_sets_interfere(struct ir3_liveness *live, struct ir3_merge_set *a,
        * allowing values to contain subregisters. For now we just test
        * everything in the stack.
        */
+      /* nx2android: the cheap half of ir3_def_live_after first, inline, before
+       * can_skip_interference (which chases copies): a value defined in
+       * another block that is neither live into nor out of current's block is
+       * not live after current, so it cannot interfere whatever the rest says.
+       * The answer is the same; on a huge spilling shader (the 5 MB Super
+       * Mario Odyssey uber pixel shader) this loop made 442 million queries,
+       * 86% of them ending in exactly that test.
+       */
+      const struct ir3_block *cur_block = current.reg->instr->block;
+      const BITSET_WORD *cur_in = live->live_in[cur_block->index];
+      const BITSET_WORD *cur_out = live->live_out[cur_block->index];
+      current.block = cur_block;
+      current.name = current.reg->name;
+      current.size = reg_size(current.reg);
       for (int i = 0; i <= dom_index; i++) {
+         if (dom[i].block != cur_block && !BITSET_TEST(cur_out, dom[i].name) &&
+             !BITSET_TEST(cur_in, dom[i].name))
+            continue;
+
          if (can_skip_interference(&current, &dom[i]))
             continue;
 

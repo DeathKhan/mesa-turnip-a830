@@ -10,6 +10,7 @@
 #include "util/u_math.h"
 
 #include "ir3.h"
+#include "util/u_dynarray.h"
 #include "ir3_shader.h"
 
 /*
@@ -26,6 +27,10 @@
  * 4) Resolve jumps and schedule blocks, marking potential convergence
  *    points with (jp)
  */
+
+/* nx2android IR3_X_HALFSPILL: a variant can be unmerged on a merged compiler; ir3_legalize sets this for the variant it legalizes (one thread at a time) */
+static _Thread_local bool x_leg_unmerged;
+#define X_LEG_MERGED(c) ((c)->mergedregs && !x_leg_unmerged)
 
 struct ir3_legalize_ctx {
    struct ir3_compiler *compiler;
@@ -218,9 +223,9 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
             struct ir3_instruction *n)
 {
    if (n->flags & IR3_INSTR_SS)
-      apply_ss(state, compiler->mergedregs);
+      apply_ss(state, X_LEG_MERGED(compiler));
    if (n->flags & IR3_INSTR_SY)
-      apply_sy(state, compiler->mergedregs);
+      apply_sy(state, X_LEG_MERGED(compiler));
 
    if (is_barrier(n)) {
       state->force_ss = true;
@@ -339,15 +344,15 @@ void
 ir3_init_legalize_state(struct ir3_legalize_state *state,
                         struct ir3_compiler *compiler)
 {
-   regmask_init(&state->needs_ss_war, compiler->mergedregs);
-   regmask_init(&state->needs_sy_war, compiler->mergedregs);
-   regmask_init(&state->needs_ss_or_sy_war, compiler->mergedregs);
-   regmask_init(&state->needs_ss_scalar_war, compiler->mergedregs);
-   regmask_init(&state->needs_ss_or_sy_scalar_war, compiler->mergedregs);
-   regmask_init(&state->needs_ss_scalar_full, compiler->mergedregs);
-   regmask_init(&state->needs_ss_scalar_half, compiler->mergedregs);
-   regmask_init(&state->needs_ss, compiler->mergedregs);
-   regmask_init(&state->needs_sy, compiler->mergedregs);
+   regmask_init(&state->needs_ss_war, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_sy_war, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_ss_or_sy_war, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_ss_scalar_war, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_ss_or_sy_scalar_war, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_ss_scalar_full, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_ss_scalar_half, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_ss, X_LEG_MERGED(compiler));
+   regmask_init(&state->needs_sy, X_LEG_MERGED(compiler));
 }
 
 static struct ir3_legalize_state *
@@ -588,7 +593,7 @@ delay_update(struct ir3_compiler *compiler,
          for (unsigned consumer_alu = 0; consumer_alu < 2; consumer_alu++) {
             for (unsigned matching_size = 0; matching_size < 2; matching_size++) {
                /* half and full registers only alias with merged register files */
-               if (!matching_size && !compiler->mergedregs)
+               if (!matching_size && !X_LEG_MERGED(compiler))
                   continue;
 
                unsigned *ready_slot =
@@ -1061,7 +1066,7 @@ resolve_dest_block(struct ir3_block *block)
    if (block->successors[1] == NULL) {
       if (list_is_empty(&block->instr_list)) {
          return block->successors[0];
-      } else if (list_length(&block->instr_list) == 1) {
+      } else if (list_is_singular(&block->instr_list)) {   /* (list_length walked the whole block for every branch) */
          struct ir3_instruction *instr =
             list_first_entry(&block->instr_list, struct ir3_instruction, node);
          if (instr->opc == OPC_JUMP) {
@@ -1139,6 +1144,18 @@ is_invertible_branch(struct ir3_instruction *instr)
    }
 }
 
+/* (nx2android) per block during the opt_jump loop (block->data): the block's
+ * flow instructions with a target, in order. opt_jump restarts from the first
+ * block whenever it deletes one, and walked every instruction of the shader
+ * each time: Ocarina of Time's largest compute kernel (10,068 blocks, 565k
+ * instructions) spent 16 s of a 59 s compile here. Only these instructions
+ * are looked at, in the same order; the list loses an entry when a jump is
+ * removed.
+ */
+struct x_flow_list {
+   struct util_dynarray instrs;
+};
+
 static bool
 opt_jump(struct ir3 *ir)
 {
@@ -1155,9 +1172,10 @@ opt_jump(struct ir3 *ir)
       block->physical_successors_count = 0;
       block->physical_predecessors_count = 0;
 
-      foreach_instr (instr, &block->instr_list) {
-         if (!is_flow(instr) || !instr->cat0.target)
-            continue;
+      struct x_flow_list *xfl = block->data;
+      util_dynarray_foreach (&xfl->instrs, struct ir3_instruction *, xi) {
+         struct ir3_instruction *instr = *xi;
+         assert(is_flow(instr) && instr->cat0.target);
 
          struct ir3_block *tblock = resolve_dest_block(instr->cat0.target);
          if (tblock != instr->cat0.target) {
@@ -1200,6 +1218,17 @@ opt_jump(struct ir3 *ir)
          struct ir3_block *tblock = jumps[i]->cat0.target;
          if (&tblock->node == block->node.next) {
             list_delinit(&jumps[i]->node);
+            util_dynarray_foreach (&xfl->instrs, struct ir3_instruction *, xi) {
+               if (*xi == jumps[i]) {
+                  /* (in order: the remaining branches keep their order) */
+                  struct ir3_instruction **arr = util_dynarray_begin(&xfl->instrs);
+                  unsigned cnt = util_dynarray_num_elements(&xfl->instrs, struct ir3_instruction *);
+                  unsigned at = xi - arr;
+                  memmove(&arr[at], &arr[at + 1], (cnt - at - 1) * sizeof(*arr));
+                  (void)util_dynarray_pop(&xfl->instrs, struct ir3_instruction *);
+                  break;
+               }
+            }
             progress = true;
             break;
          }
@@ -1775,7 +1804,7 @@ mark_helpers(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
       struct ir3_mark_helpers_data *bd =
          ralloc(ctx, struct ir3_mark_helpers_data);
       bd->valid = false;
-      regmask_init(&bd->needs_helpers, ctx->compiler->mergedregs);
+      regmask_init(&bd->needs_helpers, X_LEG_MERGED(ctx->compiler));
       block->data = bd;
    }
 
@@ -1793,7 +1822,7 @@ mark_helpers(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
          }
 
          struct ir3_mark_helpers_data prev_bd = *bd;
-         regmask_init(&bd->needs_helpers, ctx->compiler->mergedregs);
+         regmask_init(&bd->needs_helpers, X_LEG_MERGED(ctx->compiler));
          bool may_have_needs_helpers_at_entry = true;
 
          for (unsigned i = 0; i < ARRAY_SIZE(block->successors); i++) {
@@ -1818,7 +1847,7 @@ mark_helpers(struct ir3_legalize_ctx *ctx, struct ir3 *ir,
                 * us from unnecessarily invalidating predecessors. Making sure
                 * loops are handled correctly is done in helper_sched.
                 */
-               regmask_init(&bd->needs_helpers, ctx->compiler->mergedregs);
+               regmask_init(&bd->needs_helpers, X_LEG_MERGED(ctx->compiler));
                may_have_needs_helpers_at_entry = false;
                break;
             }
@@ -2493,6 +2522,7 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
    bool progress;
 
    ctx->so = so;
+   x_leg_unmerged = !so->mergedregs;
    ctx->max_bary = -1;
    ctx->compiler = ir->compiler;
    ctx->type = ir->type;
@@ -2619,8 +2649,37 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
    }
 
    bool cfg_changed = false;
-   while (opt_jump(ir))
-      cfg_changed = true;
+   {
+      /* (nx2android) each block's flow instructions with a target, for
+       * opt_jump; block->data put back afterwards
+       */
+      unsigned nb = 0;
+      foreach_block (block, &ir->block_list)
+         nb++;
+      void **saved = ralloc_array(ctx, void *, nb);
+      struct x_flow_list *lists = rzalloc_array(ctx, struct x_flow_list, nb);
+      unsigned bi = 0;
+      foreach_block (block, &ir->block_list) {
+         saved[bi] = block->data;
+         util_dynarray_init(&lists[bi].instrs, ctx);
+         foreach_instr (instr, &block->instr_list) {
+            if (is_flow(instr) && instr->cat0.target)
+               util_dynarray_append(&lists[bi].instrs, instr);
+         }
+         block->data = &lists[bi];
+         bi++;
+      }
+      struct ir3_block **blocks = ralloc_array(ctx, struct ir3_block *, nb);
+      bi = 0;
+      foreach_block (block, &ir->block_list)
+         blocks[bi++] = block;
+
+      while (opt_jump(ir))
+         cfg_changed = true;
+
+      for (unsigned i = 0; i < nb; i++)
+         blocks[i]->data = saved[i];
+   }
 
    prede_sched(ir);
 

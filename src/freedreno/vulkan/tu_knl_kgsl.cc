@@ -196,6 +196,17 @@ kgsl_bo_user_map(struct tu_device *dev, struct tu_bo *bo, uint64_t client_iova)
     * and retries instead. Kernels older than 4.17 ignore the flag and treat client_iova as a hint.
     */
    int flags = MAP_SHARED | (client_iova ? MAP_FIXED_NOREPLACE : 0);
+   /* TU_X_FIXED_REPLACE=1 (nx2android): a fixed address replaces what is mapped
+    * there. nx2android backs a game's memory pools this way, at the pool's own
+    * address (it saves the pages first and copies them back), so the GPU address
+    * of the game's memory is the game's address.
+    */
+   static int replace = -1;
+   if (replace < 0) { const char *e = getenv("TU_X_FIXED_REPLACE"); replace = e && *e == '1'; }
+   if (client_iova && replace) {
+      flags = MAP_SHARED | MAP_FIXED;
+      bo->keep_map = true;
+   }
    void *map = mmap(reinterpret_cast<void *>(client_iova), bo->size, PROT_READ | PROT_WRITE,
                     flags, dev->physical_device->local_fd, offset);
    if (map == MAP_FAILED) {
@@ -280,6 +291,95 @@ kgsl_align_flag(uint64_t align)
    }
 
    return 0;
+}
+
+/* On A8XX, freeing IB memory with a plain GPUMEM_FREE_ID leads to GPU hangs,
+ * even when the GPU is idle. Fetching IBs through a virtual BO alias whose
+ * range is unbound before the memory is freed avoids them.
+ */
+static bool
+kgsl_bo_needs_alias(struct tu_device *dev, enum tu_bo_alloc_flags flags)
+{
+   return (flags & TU_BO_ALLOC_NO_32B_ROLLOVER) &&
+          dev->physical_device->has_sparse &&
+          dev->physical_device->info->chip >= A8XX;
+}
+
+static VkResult
+kgsl_bo_create_alias(struct tu_device *dev, struct tu_bo *bo, uint64_t align)
+{
+   int fd = dev->physical_device->local_fd;
+
+   struct kgsl_gpuobj_alloc alloc = {
+      .size = bo->size,
+      .flags = KGSL_MEMFLAGS_VBO | KGSL_MEMFLAGS_VBO_NO_MAP_ZERO |
+               kgsl_align_flag(align),
+   };
+
+   if (safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_ALLOC, &alloc)) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "GPUOBJ_ALLOC failed (%s)", strerror(errno));
+   }
+
+   struct kgsl_gpumem_get_info info = {
+      .id = alloc.id,
+   };
+
+   struct kgsl_gpumem_bind_range range = {
+      .length = bo->size,
+      .child_id = bo->gem_handle,
+      .op = KGSL_GPUMEM_RANGE_OP_BIND,
+   };
+
+   struct kgsl_gpumem_bind_ranges bind = {
+      .ranges = (uint64_t)(uintptr_t)&range,
+      .ranges_nents = 1,
+      .ranges_size = sizeof(range),
+      .id = alloc.id,
+   };
+
+   if (safe_ioctl(fd, IOCTL_KGSL_GPUMEM_GET_INFO, &info) ||
+       safe_ioctl(fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &bind)) {
+      VkResult result =
+         vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                   "binding IB alias failed (%s)", strerror(errno));
+
+      struct kgsl_gpumem_free_id req = {
+         .id = alloc.id,
+      };
+      safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
+      return result;
+   }
+
+   bo->alias_handle = alloc.id;
+   bo->iova = info.gpuaddr;
+   return VK_SUCCESS;
+}
+
+static void
+kgsl_bo_destroy_alias(struct tu_device *dev, struct tu_bo *bo)
+{
+   int fd = dev->physical_device->local_fd;
+
+   struct kgsl_gpumem_bind_range range = {
+      .length = bo->size,
+      .child_id = bo->gem_handle,
+      .op = KGSL_GPUMEM_RANGE_OP_UNBIND,
+   };
+
+   struct kgsl_gpumem_bind_ranges unbind = {
+      .ranges = (uint64_t)(uintptr_t)&range,
+      .ranges_nents = 1,
+      .ranges_size = sizeof(range),
+      .id = bo->alias_handle,
+   };
+
+   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &unbind);
+
+   struct kgsl_gpumem_free_id req = {
+      .id = bo->alias_handle,
+   };
+   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
 }
 
 static VkResult
@@ -414,6 +514,10 @@ kgsl_bo_init(struct tu_device *dev,
       result = kgsl_sparse_vma_map(dev, lazy_vma, bo, 0);
    } else if (flags & TU_BO_ALLOC_REPLAYABLE) {
       result = kgsl_bo_user_map(dev, bo, client_iova);
+   } else if (kgsl_bo_needs_alias(dev, flags)) {
+      result = kgsl_bo_create_alias(dev, bo, align);
+      if (result != VK_SUCCESS)
+         kgsl_bo_finish(dev, bo);
    }
 
    if (result != VK_SUCCESS)
@@ -500,6 +604,90 @@ kgsl_bo_init_dmabuf(struct tu_device *dev,
    return VK_SUCCESS;
 }
 
+/* VK_EXT_external_memory_host: KGSL pins the pages of [host_ptr, host_ptr+size)
+ * and maps them into the GPU address space. The import is IO-coherent and
+ * write-back cached, so the CPU keeps using its own mapping with no cache
+ * maintenance. The CPU mapping stays owned by the application.
+ */
+static VkResult
+kgsl_bo_init_host_ptr(struct tu_device *dev,
+                      struct tu_bo **out_bo,
+                      void *host_ptr,
+                      uint64_t size)
+{
+   struct kgsl_gpuobj_import_useraddr import_useraddr = {
+      .virtaddr = (uintptr_t) host_ptr,
+   };
+   /* For KGSL_USER_MEM_TYPE_ADDR the kernel takes the length from priv_len. */
+   struct kgsl_gpuobj_import req = {
+      .priv = (uintptr_t) &import_useraddr,
+      .priv_len = size,
+      .flags = KGSL_MEMFLAGS_IOCOHERENT |
+               (KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT),
+      .type = KGSL_USER_MEM_TYPE_ADDR,
+   };
+
+   /* The GPU maps the pages at their CPU address where the kernel can
+    * (KGSL_MEMFLAGS_USE_CPU_MAP): nx2android imports a game's memory pools
+    * this way, so a pointer the game's shaders read from memory is a GPU
+    * address as it is, as on the Switch (no table lookup per access).
+    * TU_HOSTPTR_SVM=0 turns it off; a refused import is retried without it.
+    */
+   static int svm = -1;
+   if (svm < 0) { const char *e = getenv("TU_HOSTPTR_SVM"); svm = !(e && *e == '0'); }
+   int ret = -1;
+   if (svm && dev->physical_device->has_set_iova) {
+      req.flags |= KGSL_MEMFLAGS_USE_CPU_MAP;
+      ret = safe_ioctl(dev->physical_device->local_fd,
+                       IOCTL_KGSL_GPUOBJ_IMPORT, &req);
+      if (ret) {
+         static int said;
+         if (said++ < 4)
+            mesa_logi("tu hostptr: the GPU mapping at the CPU address was refused for %p +%#" PRIx64 " (%s): imported elsewhere", host_ptr, size, strerror(errno));
+         req.flags &= ~KGSL_MEMFLAGS_USE_CPU_MAP;
+      }
+   }
+   if (ret)
+      ret = safe_ioctl(dev->physical_device->local_fd,
+                       IOCTL_KGSL_GPUOBJ_IMPORT, &req);
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Failed to import host pointer (%s)\n", strerror(errno));
+
+   struct kgsl_gpuobj_info info_req = {
+      .id = req.id,
+   };
+   ret = safe_ioctl(dev->physical_device->local_fd,
+                    IOCTL_KGSL_GPUOBJ_INFO, &info_req);
+   if (ret) {
+      struct kgsl_gpumem_free_id free_req = { .id = req.id };
+      safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_FREE_ID, &free_req);
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "Failed to get host pointer import info (%s)\n", strerror(errno));
+   }
+
+   struct tu_bo* bo = tu_device_lookup_bo(dev, req.id);
+   assert(bo && bo->gem_handle == 0);
+
+   *bo = (struct tu_bo) {
+      .gem_handle = req.id,
+      .size = info_req.size,
+      .iova = info_req.gpuaddr,
+      .map = host_ptr,
+      .name = tu_debug_bos_add(dev, info_req.size, "hostptr"),
+      .refcnt = 1,
+      .shared_fd = -1,
+      .never_unmap = true,
+      .host_ptr = true,
+   };
+
+   tu_dump_bo_init(dev, bo);
+
+   *out_bo = bo;
+
+   return VK_SUCCESS;
+}
+
 static int
 kgsl_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
 {
@@ -547,7 +735,7 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
    tu_debug_bos_del(dev, bo);
    tu_dump_bo_del(dev, bo);
 
-   if (bo->map) {
+   if (bo->map && !bo->host_ptr && !bo->keep_map) {
       TU_RMV(bo_unmap, dev, bo);
       munmap(bo->map, bo->size);
    }
@@ -556,6 +744,9 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
       close(bo->shared_fd);
 
    TU_RMV(bo_destroy, dev, bo);
+
+   if (bo->alias_handle)
+      kgsl_bo_destroy_alias(dev, bo);
 
    struct kgsl_gpumem_free_id req = {
       .id = bo->gem_handle
@@ -2012,6 +2203,7 @@ static const struct tu_knl kgsl_knl_funcs = {
       .bo_init = kgsl_bo_init,
       .bo_init_dmabuf = kgsl_bo_init_dmabuf,
       .bo_export_dmabuf = kgsl_bo_export_dmabuf,
+      .bo_init_host_ptr = kgsl_bo_init_host_ptr,
       .bo_map = kgsl_bo_map,
       .bo_allow_dump = kgsl_bo_allow_dump,
       .bo_finish = kgsl_bo_finish,
@@ -2141,6 +2333,9 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
    device->has_cached_coherent_memory = kgsl_is_memory_type_supported(
       fd, KGSL_MEMFLAGS_IOCOHERENT |
              (KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT));
+
+   /* Host pointer imports are only exposed IO-coherent (see kgsl_bo_init_host_ptr). */
+   device->has_host_ptr_import = device->has_cached_coherent_memory;
 
    device->has_sparse = kgsl_is_virtual_bo_supported(fd);
    device->has_sparse_prr = device->has_sparse;

@@ -61,7 +61,30 @@ struct copies {
 
    /* Array of derefs that can't be chased back to a variable */
    struct util_dynarray arr;
+
+   /* (nx2android) how many of ht's variables have each mode (bit number of nir_variable::data.mode), kept in step with
+    * every insertion into and removal from ht: lookup_entry_and_kill_aliases skips its walk over the whole table for a
+    * write through a non-variable, ssbo or shared deref when no variable there can alias it
+    */
+   uint32_t ht_modes[32];
 };
+
+static inline void
+copies_ht_count(struct copies *copies, const nir_variable *var, int delta)
+{
+   copies->ht_modes[ffs(var->data.mode) - 1] += delta;
+}
+
+#ifndef NDEBUG
+static bool
+copies_ht_counts_valid(struct copies *copies)
+{
+   uint32_t n[32] = { 0 };
+   hash_table_foreach(&copies->ht, e)
+      n[ffs(((const nir_variable *)e->key)->data.mode) - 1]++;
+   return !memcmp(n, copies->ht_modes, sizeof n);
+}
+#endif
 
 struct copies_dynarray {
    struct list_head node;
@@ -102,10 +125,62 @@ value_set_ssa_components(struct value *value, nir_def *def,
    }
 }
 
+/* (nx2android) What a deref's path says cheaply about aliasing: its variable and the constant index of the array deref right after it, when the path has
+ * no cast or ptr_as_array and the variable is not an SSBO. Two derefs with keys of the same variable and different indices do not alias:
+ * nir_compare_deref_paths returns nir_derefs_do_not_alias for them (they diverge at path[1], nothing after it is a cast, both indices are
+ * constant and differ), so the comparison can be skipped with the same result.
+ */
+struct deref_key {
+   const nir_variable *var;   /* NULL: no index key */
+   uint64_t index;
+   nir_variable_mode modes;   /* path[0]->modes, always set */
+};
+
+/* as nir_deref.c modes_may_alias, which nir_compare_deref_paths applies to the two roots first */
+static inline bool
+deref_modes_may_alias(nir_variable_mode a, nir_variable_mode b)
+{
+   if ((a & (nir_var_mem_ssbo | nir_var_mem_global)) &&
+       (b & (nir_var_mem_ssbo | nir_var_mem_global)))
+      return true;
+   return a & b;
+}
+
+static struct deref_key
+deref_key_of(nir_deref_path *path)
+{
+   struct deref_key k = { NULL, 0, path->path[0]->modes };
+   nir_deref_instr *const *d = path->path;
+   if (d[0]->deref_type != nir_deref_type_var || !d[1] ||
+       d[0]->var->data.mode == nir_var_mem_ssbo ||
+       d[1]->deref_type != nir_deref_type_array ||
+       !nir_src_is_const(d[1]->arr.index))
+      return k;
+   for (unsigned i = 1; d[i]; i++) {
+      if (d[i]->deref_type == nir_deref_type_cast ||
+          d[i]->deref_type == nir_deref_type_ptr_as_array)
+         return k;
+   }
+   k.var = d[0]->var;
+   k.index = nir_src_as_uint(d[1]->arr.index);
+   return k;
+}
+
+static inline bool
+deref_keys_disjoint(const struct deref_key *a, const struct deref_key *b)
+{
+   if (!deref_modes_may_alias(b->modes, a->modes))
+      return true;
+   return a->var && a->var == b->var && a->index != b->index;
+}
+
 struct copy_entry {
    struct value src;
 
    nir_deref_and_path dst;
+
+   /* deref_key_of(dst), set when the entry is created (dst never changes) */
+   struct deref_key dst_key;
 };
 
 struct copy_prop_var_state {
@@ -386,6 +461,7 @@ copies_array_for_var(struct copy_prop_var_state *state,
    struct copies_dynarray *copies_array = get_copies_dynarray(state);
    copies_array->owner = copies;
    _mesa_hash_table_insert(&copies->ht, var, copies_array);
+   copies_ht_count(copies, var, 1);
 
    return copies_array;
 }
@@ -417,6 +493,7 @@ copy_entry_create(struct copy_prop_var_state *state,
 
    struct copy_entry new_entry = {
       .dst = *deref,
+      .dst_key = deref_key_of(deref->_path),
    };
    util_dynarray_append(copies_array, new_entry);
    return util_dynarray_top_ptr(copies_array, struct copy_entry);
@@ -467,7 +544,10 @@ lookup_entry_for_deref(struct copy_prop_var_state *state,
       copies_array_for_deref(state, copies, deref);
 
    struct copy_entry *entry = NULL;
+   const struct deref_key key = deref_key_of(deref->_path);
    util_dynarray_foreach(copies_array, struct copy_entry, iter) {
+      if (deref_keys_disjoint(&iter->dst_key, &key))
+         continue;
       nir_deref_compare_result result =
          nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
       if (result & allowed_comparisons) {
@@ -509,7 +589,13 @@ lookup_entry_and_kill_aliases_copy_array(struct copy_prop_var_state *state,
                                          struct copy_entry **entry,
                                          bool *entry_removed)
 {
+   const struct deref_key key = deref_key_of(deref->_path);
    util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
+      /* (nx2android) no source to check and a destination that cannot alias
+       * the write: every comparison below would leave it as it is
+       */
+      if (iter->src.is_ssa && deref_keys_disjoint(&iter->dst_key, &key))
+         continue;
       if (!iter->src.is_ssa) {
          /* If this write aliases the source of some entry, get rid of it */
          nir_deref_compare_result result =
@@ -565,10 +651,50 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
        deref->_path->path[0]->var->data.mode == nir_var_mem_ssbo ||
        deref->_path->path[0]->var->data.mode == nir_var_mem_shared) {
 
-      hash_table_foreach(&copies->ht, ht_entry) {
+      /* (nx2android) the walk below does nothing for a variable whose mode differs from a variable write's, or (with no
+       * deref sources anywhere) cannot alias the write's modes; a kernel with thousands of local variables and tens of
+       * thousands of writes through casts or to storage buffers walked the whole table for each (Ocarina of Time's
+       * 9442573ee4ace011: 150,000 such writes). ht_modes says whether any variable there is left to look at
+       */
+#ifndef NDEBUG
+      {  /* (checked now and then: the check is the walk this saves) */
+         static unsigned checks;
+         if (!(++checks & 0xfff))
+            assert(copies_ht_counts_valid(copies));
+      }
+#endif
+      bool walk = state->has_non_ssa_src_entries &&
+                  deref->_path->path[0]->deref_type != nir_deref_type_var;
+      if (!walk) {
+         const nir_variable_mode wm = deref->_path->path[0]->modes;
+         u_foreach_bit(b, nir_var_all) {
+            if (!copies->ht_modes[b])
+               continue;
+            const nir_variable_mode m = (nir_variable_mode)(1u << b);
+            if (deref->_path->path[0]->deref_type == nir_deref_type_var) {
+               if (m == deref->_path->path[0]->var->data.mode) {
+                  walk = true;
+                  break;
+               }
+            } else if (deref_modes_may_alias(m, wm)) {
+               walk = true;
+               break;
+            }
+         }
+      }
+
+      if (walk) hash_table_foreach(&copies->ht, ht_entry) {
          nir_variable *var = (nir_variable *)ht_entry->key;
          if (deref->_path->path[0]->deref_type == nir_deref_type_var &&
              var->data.mode != deref->_path->path[0]->var->data.mode)
+            continue;
+
+         /* (nx2android) every destination here is rooted at var, whose
+          * mode cannot alias the write's: with no deref sources anywhere,
+          * nothing in this bucket can change, so it is not cloned either
+          */
+         if (!state->has_non_ssa_src_entries &&
+             !deref_modes_may_alias(var->data.mode, deref->_path->path[0]->modes))
             continue;
 
          struct copies_dynarray *copies_array =
@@ -580,6 +706,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
                                                   &entry_removed);
 
          if (copies_array->arr.size == 0) {
+            copies_ht_count(copies, var, -1);
             _mesa_hash_table_remove(&copies->ht, ht_entry);
          }
       }
@@ -604,6 +731,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
                                                &entry, &entry_removed);
 
       if (copies_array->size == 0) {
+         copies_ht_count(copies, write_var, -1);
          _mesa_hash_table_remove_key(&copies->ht, deref->_path->path[0]->var);
       }
 
@@ -623,8 +751,10 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
 
             kill_source_aliases_copy_array(state, &other_cpda->arr, deref);
 
-            if (other_cpda->arr.size == 0)
+            if (other_cpda->arr.size == 0) {
+               copies_ht_count(copies, var, -1);
                _mesa_hash_table_remove(&copies->ht, ht_entry);
+            }
          }
       }
 
@@ -677,7 +807,25 @@ static void
 apply_barrier_for_modes(struct copy_prop_var_state *state,
                         struct copies *copies, nir_variable_mode modes)
 {
-   hash_table_foreach(&copies->ht, ht_entry) {
+   /* (nx2android) with no deref sources anywhere, a barrier only removes the entries of variables of the barrier's modes
+    * (an entry's destination is rooted at its bucket's variable): the other buckets are neither cloned nor scanned, and
+    * the table is not walked at all when it has no such variable (ht_modes)
+    */
+   bool walk = state->has_non_ssa_src_entries;
+   if (!walk) {
+      u_foreach_bit(b, modes & nir_var_all) {
+         if (copies->ht_modes[b]) {
+            walk = true;
+            break;
+         }
+      }
+   }
+
+   if (walk) hash_table_foreach(&copies->ht, ht_entry) {
+      if (!state->has_non_ssa_src_entries &&
+          !(((const nir_variable *)ht_entry->key)->data.mode & modes))
+         continue;
+
       struct copies_dynarray *copies_array =
          get_copies_array_from_ht_entry(state, copies, ht_entry);
 
@@ -997,6 +1145,7 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
          }
 
          if (copies_array->arr.size == 0) {
+            copies_ht_count(copies, (const nir_variable *)ht_entry->key, -1);
             _mesa_hash_table_remove(&copies->ht, ht_entry);
          }
       }
@@ -1490,6 +1639,7 @@ clone_copies(struct copy_prop_var_state *state, struct copies *clones,
    }
 
    _mesa_hash_table_clone_into(&clones->ht, &copies->ht);
+   memcpy(clones->ht_modes, copies->ht_modes, sizeof clones->ht_modes);
 
    util_dynarray_clear(&clones->arr);
    util_dynarray_append_dynarray(&clones->arr, &copies->arr);
@@ -1506,6 +1656,7 @@ get_copies_structure(struct copy_prop_var_state *state)
    if (list_is_empty(&state->unused_copy_structs_list)) {
       copies = ralloc(state->mem_ctx, struct copies);
       copies->ht.table = NULL;
+      memset(copies->ht_modes, 0, sizeof copies->ht_modes);
       util_dynarray_init(&copies->arr, state->mem_ctx);
    } else {
       copies = list_entry(state->unused_copy_structs_list.next,
@@ -1534,6 +1685,7 @@ copy_prop_vars_cf_node(struct copy_prop_var_state *state,
       struct copies *impl_copies = get_copies_structure(state);
       _mesa_hash_table_init(&impl_copies->ht, state->mem_ctx,
                             _mesa_hash_pointer, _mesa_key_pointer_equal);
+      memset(impl_copies->ht_modes, 0, sizeof impl_copies->ht_modes);
 
       foreach_list_typed_safe(nir_cf_node, cf_node, node, &impl->body)
          copy_prop_vars_cf_node(state, impl_copies, cf_node);

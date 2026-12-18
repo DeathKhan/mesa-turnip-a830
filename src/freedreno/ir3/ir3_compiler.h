@@ -11,6 +11,7 @@
 
 #include "compiler/nir/nir.h"
 #include "util/disk_cache.h"
+#include <stdlib.h>
 #include "util/log.h"
 #include "util/perf/cpu_trace.h"
 
@@ -59,6 +60,13 @@ struct ir3_compiler_options {
 
    /* If draw_id should be lowered in nir */
    bool lower_draw_id;
+};
+
+struct ir3_gpu_profile {
+    uint32_t reg_efficiency;
+    uint32_t max_sy_inflight;
+    uint32_t max_ss_inflight;
+    bool force_double_threadsize;
 };
 
 struct ir3_compiler {
@@ -239,6 +247,13 @@ struct ir3_compiler {
 
    bool cat3_rel_offset_0_quirk;
 
+   /*
+    * Some low-bandwidth parts benefit from spending a little more constant
+    * file space to merge nearby promoted UBO ranges. This reduces the number
+    * of memory-backed UBO fetch windows left in hot shader code.
+    */
+   bool coalesce_ubo_push_ranges;
+
    struct {
       /* The number of cycles needed for the result of one ALU operation to be
        * available to another ALU operation. Only valid when the halfness of the
@@ -319,6 +334,7 @@ enum ir3_shader_debug {
    IR3_DBG_RAMSGS = BITFIELD_BIT(23),
    IR3_DBG_NOALIASTEX = BITFIELD_BIT(24),
    IR3_DBG_NOALIASRT = BITFIELD_BIT(25),
+   IR3_DBG_NOIMMCONST = BITFIELD_BIT(26),
 };
 
 extern enum ir3_shader_debug ir3_shader_debug;
@@ -377,6 +393,50 @@ ir3_shader_debug_hash_key()
         IR3_DBG_SHADER_INTERNAL | IR3_DBG_SCHEDMSGS | IR3_DBG_RAMSGS));
 }
 
+/* Experimental exact integer product reuse; disabled unless explicitly set. */
+/* Default-off fragment SSBO byte-offset normalization and width-3 loads. */
+bool ir3_x_material_vectorize_enabled(void);
+bool ir3_x_mul_offset_enabled(void);
+bool ir3_x_cas_licm_enabled(void);
+/* 0: off, 1: all stages, 2: fragment only (keeps compute occupancy). */
+unsigned ir3_x_lowbit_add_mode(void);
+bool ir3_x_lowbit_add_enabled(mesa_shader_stage stage);
+
+/* nx2android: the IR3_X_* codegen options in force (IR3_X_HALFSPILL, IR3_X_NOVEC_CS) with their code revision, for the pipeline cache key;
+ * 0 when none is set, so keys without them stay as they were. A cached binary made under other options (or by an older revision of one)
+ * is then never taken for this one: a driver build id kept across builds (-Dtu-build-id, to keep the cache valid) let binaries of an
+ * earlier experiment live on after its env rows were removed. Bump IR3_X_CODE_REV when the output of an option changes. */
+#define IR3_X_CODE_REV 7   /* Fragment SSBO byte-offset normalization + width-3 vectorization. */
+static inline uint32_t
+ir3_x_options_hash_key(void)
+{
+   static int key = -1;
+   if (key < 0) {
+      const char *hs = getenv("IR3_X_HALFSPILL"), *nv = getenv("IR3_X_NOVEC_CS");
+      const char *fn = getenv("IR3_X_FAST_NAN"), *sf = getenv("IR3_X_SSBO_FOLD"), *nt = getenv("IR3_X_NO_TXS_PREAMBLE");
+      const char *nf = getenv("IR3_X_NOVEC_FS"), *sa = getenv("IR3_X_SINK_ALL"), *sl = getenv("IR3_X_SHFL_LDS");
+      int h = hs ? atoi(hs) : 0, v = nv && atoi(nv) > 0;
+      int b_fn = fn && atoi(fn) > 0, b_sf = sf && atoi(sf) > 0, b_nt = nt && atoi(nt) > 0;
+      int b_nf = nf && atoi(nf) > 0, i_sa = sa ? atoi(sa) : 0, b_sl = sl && atoi(sl) > 0;
+      uint32_t k = (h > 0 ? (uint32_t)(h & 0xff) : 0u)
+         | ((uint32_t)v << 8)
+         | ((uint32_t)b_fn << 9)
+         | ((uint32_t)b_sf << 10)
+         | ((uint32_t)b_nt << 11)
+         | ((uint32_t)ir3_x_mul_offset_enabled() << 12)
+         | ((uint32_t)(ir3_x_lowbit_add_mode() & 3) << 13)
+         | ((uint32_t)ir3_x_cas_licm_enabled() << 15)
+         | ((uint32_t)b_nf << 16)
+         | ((uint32_t)(i_sa & 3) << 17)
+         | ((uint32_t)b_sl << 19)
+         | ((uint32_t)ir3_x_material_vectorize_enabled() << 20);
+      if (k)
+         k |= (uint32_t)IR3_X_CODE_REV << 24;
+      key = (int)k;
+   }
+   return (uint32_t)key;
+}
+
 /* Returns a pointer to internal static tmp buffer. */
 const char *
 ir3_shader_debug_as_string(void);
@@ -386,6 +446,52 @@ bool ir3_shader_bisect_need_shader_key(void);
 void ir3_shader_bisect_dump_id(struct ir3_shader_variant *v);
 bool ir3_shader_bisect_select(struct ir3_shader_variant *v);
 bool ir3_shader_bisect_disasm_select(struct ir3_shader_variant *v);
+
+/* ========== A8XX HELPER FUNCTIONS ========== */
+
+struct ir3_gpu_profile;
+struct ir3_gpu_profile ir3_get_gpu_profile(uint32_t chip_id);
+uint32_t ir3_effective_reg_size(struct ir3_compiler *compiler);
+
+static inline bool
+ir3_force_double_threadsize(struct ir3_compiler *compiler)
+{
+   if (compiler->gen >= 8) {
+      struct ir3_gpu_profile profile = ir3_get_gpu_profile(compiler->dev_id->chip_id);
+      return profile.force_double_threadsize;
+   }
+   return compiler->info->props.supports_double_threadsize;
+}
+
+/* Helper function to check if A8XX should use aggressive const limits */
+static inline bool
+ir3_use_aggressive_const_limits(struct ir3_compiler *compiler)
+{
+   return compiler->gen >= 8;
+}
+
+/* Helper function to get optimal delay slots for current gen */
+static inline unsigned
+ir3_get_alu_to_alu_delay(struct ir3_compiler *compiler)
+{
+   if (compiler->gen >= 8)
+      return 1;
+   if (compiler->gen >= 7)
+      return 2;
+   return 3;
+}
+
+static inline unsigned
+ir3_get_non_alu_delay(struct ir3_compiler *compiler)
+{
+   if (compiler->gen >= 8)
+      return 4;
+   if (compiler->gen >= 7)
+      return 5;
+   return 6;
+}
+
+/* ========== END A8XX HELPER FUNCTIONS ========== */
 
 ENDC;
 

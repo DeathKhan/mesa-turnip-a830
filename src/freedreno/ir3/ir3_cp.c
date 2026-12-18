@@ -624,7 +624,8 @@ ir3_cp(struct ir3 *ir, struct ir3_shader_variant *so, bool lower_imm_to_const)
    struct ir3_cp_ctx ctx = {
       .shader = ir,
       .so = so,
-      .lower_imm_to_const = lower_imm_to_const,
+      .lower_imm_to_const = lower_imm_to_const && !(ir3_shader_debug & IR3_DBG_NOIMMCONST) &&
+                            !so->shader_options.no_imm_const,
    };
 
    /* This is a bit annoying, and probably wouldn't be necessary if we

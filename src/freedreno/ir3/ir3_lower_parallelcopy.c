@@ -473,7 +473,8 @@ handle_copies(struct ir3_shader_variant *v, struct ir3_instruction *instr,
        */
       ctx.entry_count = 0;
       for (unsigned i = 0; i < entry_count; i++) {
-         if (entries[i].flags & IR3_REG_HALF)
+         /* shared half copies were handled with the shared ones above */
+         if ((entries[i].flags & (IR3_REG_HALF | IR3_REG_SHARED)) == IR3_REG_HALF)
             ctx.entries[ctx.entry_count++] = entries[i];
       }
       _handle_copies(v->compiler, instr, &ctx);

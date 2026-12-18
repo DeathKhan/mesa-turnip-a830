@@ -69,6 +69,8 @@ struct tu_draw_state {
    uint64_t iova;
    uint16_t size;
    bool writeable;
+   /* CPU source of immutable state, used by native chunk compilation. */
+   const uint32_t *map;
 };
 
 struct tu_bo_array {
@@ -113,6 +115,7 @@ struct tu_cs
    const char *name;
 
    struct tu_device *device;
+   struct tu_x_chunk *x_chunk; /* non-NULL only while cold-recording a chunk */
    enum tu_cs_mode mode;
    bool writeable;
    /* Whether entries of this CS may be submitted to the kernel as IB1s. */
@@ -300,6 +303,7 @@ tu_cs_end_draw_state(struct tu_cs *cs, struct tu_cs *sub_cs)
       .iova = entry.bo->iova + entry.offset,
       .size = entry.size / sizeof(uint32_t),
       .writeable = sub_cs->writeable,
+      .map = (const uint32_t *)((const char *)entry.bo->map + entry.offset),
    };
 }
 
@@ -346,6 +350,7 @@ tu_cs_draw_state(struct tu_cs *sub_cs, struct tu_cs *cs, uint32_t size)
       .iova = memory.iova,
       .size = size,
       .writeable = sub_cs->writeable,
+      .map = memory.map,
    };
 }
 

@@ -29,6 +29,8 @@ struct u_gralloc_buffer_handle {
    const native_handle_t *handle;
    int hal_format;
    int pixel_stride;
+   /* the buffer's size in pixels where the caller knows it (0 otherwise): a vendor YUV layout is computed from it */
+   int width, height;
 };
 
 struct u_gralloc_buffer_basic_info {

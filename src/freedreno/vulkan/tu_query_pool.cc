@@ -1050,6 +1050,7 @@ tu_CmdResetQueryPool(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+   tu_x_chunk_query_boundary(cmdbuf);
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_TIMESTAMP:
@@ -1454,6 +1455,10 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
+
+   tu_x_chunk_query_boundary(cmdbuf);
+   if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
+      cmdbuf->state.non_occlusion_queries_running++;
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
@@ -2054,6 +2059,12 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
 
+   tu_x_chunk_query_boundary(cmdbuf);
+   if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION) {
+      assert(cmdbuf->state.non_occlusion_queries_running);
+      cmdbuf->state.non_occlusion_queries_running--;
+   }
+
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       emit_end_occlusion_query<CHIP>(cmdbuf, pool, query);
@@ -2094,6 +2105,7 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+   tu_x_chunk_query_boundary(cmd);
 
    /* Inside a render pass, just write the timestamp multiple times so that
     * the user gets the last one if we use GMEM. There isn't really much

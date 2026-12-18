@@ -972,6 +972,169 @@ copy_vars(nir_builder *b, struct exec_list *dests, struct exec_list *srcs)
    }
 }
 
+/* The hardware runs a geometry shader once for each vertex it may emit (the
+ * runs differ in local_thread_id, see the emit_vertex lowering below), and
+ * every run executes the whole body.  A store or an atomic to memory would
+ * then happen max_vertices times for one primitive, where the API's shader
+ * runs once: a shader that counts or appends per primitive (Donkey Kong
+ * Bananza compacts the triangles that survive its culling into the index
+ * buffer of a later draw) counted and appended three times.  The writes are
+ * kept in the run of thread 0 alone.  An atomic's result reads 0 in the other
+ * runs: what a shader emits must not depend on it (none met does).
+ * TU_X_GS_STORES_ALL=1: as upstream, every run writes.
+ */
+static bool
+gs_writes_memory(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_2x32:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_2x32:
+   case nir_intrinsic_global_atomic_swap_2x32:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+lower_gs_writes_once(nir_function_impl *impl, nir_builder *b)
+{
+   const char *all = getenv("TU_X_GS_STORES_ALL");
+   if (all && atoi(all))
+      return;
+
+   unsigned n = 0, cap = 64;
+   nir_intrinsic_instr **list = malloc(cap * sizeof(*list));
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (!gs_writes_memory(intr))
+            continue;
+         if (n == cap) {
+            cap *= 2;
+            list = realloc(list, cap * sizeof(*list));
+         }
+         list[n++] = intr;
+      }
+   }
+
+   for (unsigned i = 0; i < n; i++) {
+      nir_intrinsic_instr *intr = list[i];
+      bool has_def = nir_intrinsic_infos[intr->intrinsic].has_dest;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *zero = has_def ?
+         nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+      nir_push_if(b, nir_ieq_imm(b, local_thread_id(b), 0));
+      nir_instr_remove(&intr->instr);
+      nir_builder_instr_insert(b, &intr->instr);
+      nir_pop_if(b, NULL);
+      if (has_def) {
+         nir_def *phi = nir_if_phi(b, &intr->def, zero);
+         /* (not nir_def_rewrite_uses_after, which expects the two in one block
+          * and would hand the phi its own result)
+          */
+         nir_foreach_use_including_if_safe (use, &intr->def) {
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use) == nir_def_instr(phi))
+               continue;
+            nir_src_rewrite(use, phi);
+         }
+      }
+   }
+
+   free(list);
+}
+
+/* VK_NV_viewport_array2's viewport mask, as far as one viewport goes: the
+ * hardware takes a viewport index, not a mask, so a primitive goes to the
+ * lowest viewport its mask names and a vertex emitted under an empty mask is
+ * not emitted (NVIDIA's rasterizer drops a primitive whose mask is 0).  A mask
+ * with several bits would need the primitive emitted once for each: not done.
+ * The variable becomes a temporary, so the shader's own loads of it still
+ * read what it stored (translated Maxwell code keeps a keep / drop flag
+ * there).
+ */
+static void
+lower_gs_viewport_mask(nir_shader *shader, nir_function_impl *impl,
+                       nir_builder *b)
+{
+   nir_variable *mask = nir_find_variable_with_location(
+      shader, nir_var_shader_out, VARYING_SLOT_VIEWPORT_MASK);
+   if (!mask)
+      return;
+
+   nir_variable *vp = nir_find_variable_with_location(
+      shader, nir_var_shader_out, VARYING_SLOT_VIEWPORT);
+   if (!vp) {
+      vp = nir_variable_create(shader, nir_var_shader_out, glsl_int_type(),
+                               "viewport_from_mask");
+      vp->data.location = VARYING_SLOT_VIEWPORT;
+      vp->data.interpolation = INTERP_MODE_NONE;
+      vp->data.driver_location = shader->num_outputs++;
+   }
+
+   mask->data.mode = nir_var_shader_temp;
+   mask->data.location = 0;
+
+   unsigned n = 0, cap = 16;
+   nir_intrinsic_instr **list = malloc(cap * sizeof(*list));
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_emit_vertex)
+            continue;
+         if (n == cap) {
+            cap *= 2;
+            list = realloc(list, cap * sizeof(*list));
+         }
+         list[n++] = intr;
+      }
+   }
+
+   for (unsigned i = 0; i < n; i++) {
+      nir_intrinsic_instr *intr = list[i];
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_deref_instr *d = nir_build_deref_var(b, mask);
+      if (glsl_type_is_array(mask->type))
+         d = nir_build_deref_array_imm(b, d, 0);
+      nir_def *m = nir_load_deref(b, d);
+      nir_store_var(b, vp, nir_imax(b, nir_find_lsb(b, m), nir_imm_int(b, 0)),
+                    0x1);
+      nir_push_if(b, nir_ine_imm(b, m, 0));
+      nir_instr_remove(&intr->instr);
+      nir_builder_instr_insert(b, &intr->instr);
+      nir_pop_if(b, NULL);
+   }
+
+   free(list);
+   shader->info.outputs_written &= ~VARYING_BIT_VIEWPORT_MASK;
+   shader->info.outputs_written |= VARYING_BIT_VIEWPORT;
+   nir_fixup_deref_modes(shader);
+}
+
 static void
 lower_gs_block(nir_block *block, nir_builder *b, struct state *state)
 {
@@ -1050,6 +1213,14 @@ ir3_nir_lower_gs(nir_shader *shader)
    }
 
    lower_mixed_streams(shader);
+
+   {
+      nir_function_impl *entry = nir_shader_get_entrypoint(shader);
+      nir_builder wb = nir_builder_create(entry);
+      lower_gs_viewport_mask(shader, entry, &wb);
+      lower_gs_writes_once(entry, &wb);
+      nir_progress(true, entry, nir_metadata_none);
+   }
 
    /* Create an output var for vertex_flags. This will be shadowed below,
     * same way regular outputs get shadowed, and this variable will become a

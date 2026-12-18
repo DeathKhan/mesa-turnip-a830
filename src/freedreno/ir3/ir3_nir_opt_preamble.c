@@ -307,6 +307,38 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
       .cb_data = v,
    };
 
+   static int no_txs = -1;
+   if (no_txs < 0) {
+      const char *e = getenv("IR3_X_NO_TXS_PREAMBLE");
+      no_txs = e && atoi(e) > 0;
+   }
+   if (no_txs) {
+      bool has_txs = false;
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type == nir_instr_type_tex &&
+                   nir_instr_as_tex(instr)->op == nir_texop_txs) {
+                  has_txs = true;
+                  break;
+               }
+            }
+            if (has_txs)
+               break;
+         }
+      }
+      if (has_txs) {
+         nir_shader *probe = nir_shader_clone(NULL, nir);
+         nir_opt_preamble_options probe_opts = options;
+         probe_opts.disallow_txs = true;
+         unsigned probe_size = 0;
+         nir_opt_preamble(probe, &probe_opts, &probe_size);
+         ralloc_free(probe);
+         if (probe_size >= 16)
+            options.disallow_txs = true;
+      }
+   }
+
    unsigned size = 0;
    bool progress = nir_opt_preamble(nir, &options, &size);
 
@@ -318,6 +350,88 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
    }
 
    return progress;
+}
+
+/* nx2android: the work the preamble pass would hoist out of this shader (ALU, texture and intrinsic instructions in its
+ * preamble other than the stores of the results), found on a copy, so nothing of the variant changes (no constant space is
+ * allocated). Each invocation of the main shader saves about that many instructions when the preamble runs.
+ */
+static unsigned
+x_count_work(nir_function_impl *impl)
+{
+   unsigned n = 0;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_tex)
+            n++;
+         else if (instr->type == nir_instr_type_intrinsic &&
+                  nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_preamble)
+            n++;
+      }
+   }
+   return n;
+}
+
+/* the work of the shader as it is (its entry point), next to which the preamble's work is judged */
+unsigned
+ir3_x_shader_work(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   return impl ? x_count_work(impl) : 0;
+}
+
+/* the share of the shader's work (percent) below which a preamble is not worth its run at every draw: IR3_X_PREAMBLE_PCT, default 10 */
+unsigned
+ir3_x_preamble_pct(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("IR3_X_PREAMBLE_PCT");
+      v = e ? atoi(e) : 10;
+   }
+   return v;
+}
+
+unsigned
+ir3_x_preamble_trial(nir_shader *nir, struct ir3_shader_variant *v)
+{
+   const struct ir3_const_state *const_state = ir3_const_state(v);
+   unsigned max_size = ir3_const_state_get_free_space(v, const_state, v->compiler->const_upload_unit) * 4;
+   if (max_size == 0)
+      return 0;
+
+   nir_shader *c = nir_shader_clone(NULL, nir);
+   nir_opt_preamble_options options = {
+      .drawid_uniform = true,
+      .subgroup_size_uniform = true,
+      .load_workgroup_size_allowed = true,
+      .def_size = def_size,
+      .preamble_storage_size[nir_preamble_class_general] = max_size,
+      .instr_cost_cb = instr_cost,
+      .avoid_instr_cb = avoid_instr,
+      .rewrite_cost_cb = rewrite_cost,
+      .cb_data = v,
+   };
+   unsigned size = 0, n = 0;
+   if (nir_opt_preamble(c, &options, &size)) {
+      nir_function_impl *pre = nir_shader_get_preamble(c);
+      if (pre)
+         n = x_count_work(pre);
+   }
+   ralloc_free(c);
+   return n;
+}
+
+/* the threshold: IR3_X_PREAMBLE_MIN (instructions), default 64 */
+unsigned
+ir3_x_preamble_min(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("IR3_X_PREAMBLE_MIN");
+      v = e ? atoi(e) : 64;
+   }
+   return v;
 }
 
 /* This isn't nearly as comprehensive as what's done in nir_opt_preamble, but in

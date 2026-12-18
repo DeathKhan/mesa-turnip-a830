@@ -13,12 +13,164 @@
 #include "ir3_shader.h"
 #include "nir.h"
 #include "nir_intrinsics_indices.h"
+#include "nir_builder.h"
+#include "util/hash_table.h"
 #include "util/u_math.h"
 
 static bool
 should_lower_undef(nir_undef_instr *undef)
 {
    return undef->def.bit_size == 1;
+}
+
+
+/* Rebuild the pure ALU chain behind d where everything in it dominates
+ * the end of tgt; NULL when something in it (a load, a phi) cannot move.
+ */
+static nir_def *
+grok_remat(nir_builder *b, nir_def *d, nir_block *tgt, struct hash_table *memo,
+           unsigned depth)
+{
+   nir_instr *in = nir_def_instr(d);
+   if (nir_block_dominates(in->block, tgt))
+      return d;
+   struct hash_entry *he = _mesa_hash_table_search(memo, d);
+   if (he)
+      return he->data;
+   if (depth > 32)
+      return NULL;
+   nir_instr *c = NULL;
+   if (in->type == nir_instr_type_load_const || in->type == nir_instr_type_undef) {
+      c = nir_instr_clone(b->shader, in);
+   } else if (in->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(in);
+      nir_def *srcs[NIR_ALU_MAX_INPUTS];
+      unsigned n = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < n; i++) {
+         srcs[i] = grok_remat(b, alu->src[i].src.ssa, tgt, memo, depth + 1);
+         if (!srcs[i])
+            return NULL;
+      }
+      c = nir_instr_clone(b->shader, in);
+      nir_alu_instr *calu = nir_instr_as_alu(c);
+      for (unsigned i = 0; i < n; i++)
+         calu->src[i].src = nir_src_for_ssa(srcs[i]);
+   } else {
+      return NULL;
+   }
+   nir_builder_instr_insert(b, c);
+   nir_def *r = nir_instr_def(c);
+   _mesa_hash_table_insert(memo, d, r);
+   return r;
+}
+
+/* Implicit-LOD samples whose descriptor varies across the wave get explicit
+ * gradients, taken where the quad is still whole.
+ *
+ * Turnip reports quadDivergentImplicitLod=false: when the fibers of a quad
+ * use different descriptors (every material boundary of a terrain whose
+ * material IDs come from a texture, as in NVN games translated without
+ * NonUniform decorations) the implicit LOD is undefined, and on A830 it
+ * shows as 1-pixel dark or tinted seams.  The derivatives must also not be
+ * taken inside the divergent branches these samples usually sit in (the
+ * quad neighbours there are disabled), so the coordinate is rebuilt and
+ * differentiated just before the top-level control flow holding the
+ * sample, where every fiber of the quad, helpers included, still runs.
+ * A bias scales the gradients by 2^bias.
+ */
+static bool
+grok_lower_divergent_implicit_lod(nir_shader *s)
+{
+   if (s->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   static int off = -1;
+   if (off < 0) { const char *e = getenv("IR3_X_NO_DIVLOD"); off = e && atoi(e) > 0; }
+   if (off)
+      return false;
+
+   nir_divergence_analysis(s);
+   bool any = false;
+   nir_foreach_function_impl (impl, s) {
+      bool progress = false;
+      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block_safe (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op != nir_texop_tex && tex->op != nir_texop_txb)
+               continue;
+            if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
+                nir_tex_instr_src_index(tex, nir_tex_src_lod) >= 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_ddx) >= 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0)
+               continue;
+            int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+            if (ci < 0)
+               continue;
+            bool div = false;
+            static const nir_tex_src_type hs[] = {
+               nir_tex_src_texture_handle, nir_tex_src_sampler_handle,
+               nir_tex_src_texture_offset, nir_tex_src_sampler_offset,
+            };
+            for (unsigned i = 0; i < ARRAY_SIZE(hs); i++) {
+               int k = nir_tex_instr_src_index(tex, hs[i]);
+               if (k >= 0 && nir_src_is_divergent(&tex->src[k].src))
+                  div = true;
+            }
+            if (!div)
+               continue;
+
+            nir_def *coord = tex->src[ci].src.ssa;
+            unsigned nc = tex->coord_components - (tex->is_array ? 1 : 0);
+            if (nc < 1 || nc > 3)
+               continue;
+
+            /* the top-level CF node holding the sample */
+            nir_cf_node *top = &block->cf_node;
+            bool in_loop = false;
+            while (top->parent && top->parent->type != nir_cf_node_function) {
+               top = top->parent;
+               if (top->type == nir_cf_node_loop)
+                  in_loop = true;
+            }
+            nir_def *dc = NULL;
+            if (top != &block->cf_node && !in_loop) {
+               nir_block *tgt = nir_cf_node_as_block(nir_cf_node_prev(top));
+               b.cursor = nir_after_block(tgt);
+               struct hash_table *memo = _mesa_pointer_hash_table_create(NULL);
+               dc = grok_remat(&b, coord, tgt, memo, 0);
+               _mesa_hash_table_destroy(memo, NULL);
+            }
+            if (!dc) {
+               /* best effort: right where the coordinate is made */
+               b.cursor = nir_after_instr_and_phis(nir_def_instr(coord));
+               dc = coord;
+            }
+            dc = nir_channels(&b, dc, nir_component_mask(nc));
+            nir_def *dx = nir_ddx(&b, dc), *dy = nir_ddy(&b, dc);
+
+            b.cursor = nir_before_instr(instr);
+            int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+            if (bi >= 0) {
+               nir_def *bias = tex->src[bi].src.ssa;
+               nir_def *sc = nir_fexp2(&b, nir_f2fN(&b, bias, 32));
+               sc = nir_f2fN(&b, sc, dx->bit_size);
+               dx = nir_fmul(&b, dx, sc);
+               dy = nir_fmul(&b, dy, sc);
+               nir_tex_instr_remove_src(tex, bi);
+            }
+            nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
+            nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
+            tex->op = nir_texop_txd;
+            progress = true;
+         }
+      }
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+   return any;
 }
 
 struct ir3_context *
@@ -82,6 +234,12 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
     * nir_lower_locals_to_regs).  However, we want a final swing of a
     * few passes to have a chance at optimizing the result.
     */
+   if (ir3_x_cas_licm_enabled())
+      NIR_PASS(progress, ctx->s, ir3_nir_opt_cas_licm);
+   if (ir3_x_lowbit_add_enabled(ctx->s->info.stage))
+      NIR_PASS(progress, ctx->s, ir3_nir_opt_lowbit_add);
+   if (ir3_x_mul_offset_enabled())
+      NIR_PASS(progress, ctx->s, ir3_nir_opt_mul_offset);
    NIR_PASS(progress, ctx->s, ir3_nir_lower_imul);
    while (progress) {
       progress = false;
@@ -131,9 +289,24 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
     */
    NIR_PASS(_, ctx->s, nir_lower_undef_to_zero, should_lower_undef);
 
+   /* nx2android IR3_X_NOVEC_CS=1: no ALU vectorization in compute shaders. In Ocarina of Time's translated kernels it grouped operations from
+    * different points into one vector at the earliest of them (kernel 819c33c90234fcb6: 42 booleans of one vectorized iand made 20+ blocks
+    * before their uses), and assembling and splitting the vectors cost moves: offline over 842 kernels, instructions -3.7% in the 223 that
+    * spill (memory spill instructions -19%) and -0.9% in the rest, where 491 kernels gain waves (8 or 6 -> 10) */
+   static int x_novec_cs = -1, x_novec_fs = -1, x_sink_all = -1;
+   if (x_novec_cs < 0) { const char *e = getenv("IR3_X_NOVEC_CS"); x_novec_cs = e && atoi(e) > 0; }
+   if (x_novec_fs < 0) { const char *e = getenv("IR3_X_NOVEC_FS"); x_novec_fs = e && atoi(e) > 0; }
+   if (x_sink_all < 0) { const char *e = getenv("IR3_X_SINK_ALL"); x_sink_all = e ? atoi(e) : 0; }
+   if (x_sink_all > 0) {
+      nir_move_options opts = nir_move_const_undef | nir_move_copies | nir_move_load_ubo | nir_move_comparisons;
+      if (x_sink_all >= 2) opts |= nir_move_alu;
+      NIR_PASS(_, ctx->s, nir_opt_sink, opts);
+   }
    bool vectorized = false;
-   NIR_PASS(vectorized, ctx->s, nir_opt_vectorize, ir3_nir_vectorize_filter,
-            NULL);
+   if (!((x_novec_cs && mesa_shader_stage_is_compute(ctx->s->info.stage)) ||
+         (x_novec_fs && ctx->s->info.stage == MESA_SHADER_FRAGMENT)))
+      NIR_PASS(vectorized, ctx->s, nir_opt_vectorize, ir3_nir_vectorize_filter,
+               NULL);
 
    if (vectorized) {
       NIR_PASS(_, ctx->s, nir_opt_undef);
@@ -148,6 +321,10 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
        */
       NIR_PASS(_, ctx->s, nir_opt_if, 0);
    }
+
+   /* before the final divergence analysis below, which then sees the new
+    * derivatives too */
+   NIR_PASS(_, ctx->s, grok_lower_divergent_implicit_lod);
 
    NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);
 

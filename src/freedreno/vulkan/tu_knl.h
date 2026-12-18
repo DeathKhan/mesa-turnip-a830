@@ -57,12 +57,20 @@ struct tu_bo {
     * export file descriptor.
     */
    int shared_fd;
+
+   /* Virtual BO the GPU accesses this BO through, or 0 if none. */
+   uint32_t alias_handle;
 #endif
 
    bool implicit_sync : 1;
    bool never_unmap : 1;
+   /* mapped over pages the application owns (TU_X_FIXED_REPLACE): the address is
+    * the application's again once the BO is gone, so it is not unmapped */
+   bool keep_map : 1;
    bool cached_non_coherent : 1;
    bool lazy : 1;
+   /* Imported from a host pointer (VK_EXT_external_memory_host); map is not ours. */
+   bool host_ptr : 1;
 
    bool dump;
 
@@ -152,6 +160,8 @@ struct tu_knl {
                               uint64_t size, uint64_t align,
                               enum tu_bo_alloc_flags flags, int prime_fd);
    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+   VkResult (*bo_init_host_ptr)(struct tu_device *dev, struct tu_bo **out_bo,
+                                void *host_ptr, uint64_t size);
    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
    void (*bo_allow_dump)(struct tu_device *dev, struct tu_bo *bo);
@@ -234,6 +244,10 @@ tu_bo_init_dmabuf(struct tu_device *dev,
 
 int
 tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+
+VkResult
+tu_bo_init_host_ptr(struct tu_device *dev, struct tu_bo **bo,
+                    void *host_ptr, uint64_t size);
 
 void
 tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);

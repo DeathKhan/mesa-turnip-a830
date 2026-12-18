@@ -2866,6 +2866,25 @@ ir3_ra(struct ir3_shader_variant *v)
               ROUND_DOWN_TO(phys_file_size - limit_pressure.half, 4 * 2));
    }
 
+   /* nx2android IR3_X_HALFSPILL=1 (unmerged mode only): a compute shader that would spill gives the half bank above its own half values to its
+    * spill slots, and one full component to its reloads (ir3_lower_spill.c x_hs_convert) */
+   v->ir->x_hs = false;
+   {
+      if (v->x_hs_try && !v->mergedregs && mesa_shader_stage_is_compute(v->type) &&
+          max_pressure.full > limit_pressure.full && limit_pressure.full >= 8) {
+         unsigned need = ALIGN_POT(max_pressure.half, 4) + 8;   /* the shader's own half values, with room for their vectors */
+         if (need + 16 <= limit_pressure.half) {
+            v->ir->x_hs = true;
+            v->ir->x_hs_base = need;
+            v->ir->x_hs_off0 = v->pvtmem_size;
+            v->ir->x_hs_cap = limit_pressure.half;
+            limit_pressure.half = need;
+            limit_pressure.full -= 8;   /* a whole vec4 (one component would break vec4 alignment and make RA shuffle): its x is the reloads temporary */
+            v->ir->x_hs_tmp = limit_pressure.full / 2;
+         }
+      }
+   }
+
    d("limit pressure:");
    d("\tfull: %u", limit_pressure.full);
    d("\thalf: %u", limit_pressure.half);
@@ -2889,6 +2908,14 @@ ir3_ra(struct ir3_shader_variant *v)
       }
       d("max pressure exceeded, spilling!");
       IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure);
+      if (v->ir->x_hs) {
+         /* nx2android IR3_X_HALFSPILL: the spill slots packed by live range, then at the top of the half bank (the shader's own half values get the rest) */
+         unsigned packed = ir3_x_hs_pack_slots(v->ir, v->ir->x_hs_off0);
+         v->pvtmem_size = v->ir->x_hs_off0 + ALIGN_POT(packed, 4);
+         unsigned span = ALIGN_POT((v->pvtmem_size - v->ir->x_hs_off0) / 2, 4);
+         if (span < v->ir->x_hs_cap - v->ir->x_hs_base)
+            v->ir->x_hs_base = v->ir->x_hs_cap - span;
+      }
       ir3_calc_pressure(v, live, &max_pressure);
 
       d("max pressure after spilling:");
@@ -2914,6 +2941,8 @@ ir3_ra(struct ir3_shader_variant *v)
 
    if (!v->mergedregs)
       ctx->half.size = MIN2(RA_HALF_SIZE, phys_file_size - ctx->full.size);
+   if (v->ir->x_hs)   /* nx2android IR3_X_HALFSPILL: the half registers above x_hs_base hold spills */
+      ctx->half.size = MIN2(ctx->half.size, v->ir->x_hs_base);
 
    ctx->shared.size = RA_SHARED_SIZE;
 
@@ -2955,8 +2984,10 @@ ir3_ra(struct ir3_shader_variant *v)
 
    ir3_debug_print(v->ir, "AFTER: register allocation");
 
+   v->x_spilled = spilled;
    if (spilled) {
       IR3_PASS(v->ir, ir3_lower_spill);
+      v->x_hs_left = v->ir->x_hs_left;
    }
 
    ir3_lower_copies(v);

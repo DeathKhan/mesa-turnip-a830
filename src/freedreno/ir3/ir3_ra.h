@@ -130,12 +130,25 @@ ra_reg_is_predicate(const struct ir3_register *reg)
 #define RA_SHARED_HALF_SIZE (4 * 8)
 #define RA_MAX_FILE_SIZE RA_FULL_SIZE
 
+struct ir3_last_use_table {
+   uint32_t mask;
+   uint32_t slots[]; /* pairs: name (0 = empty), last use ip + 1 */
+};
+
 struct ir3_liveness {
    unsigned block_count;
    unsigned interval_offset;
    DECLARE_ARRAY(struct ir3_register *, definitions);
    DECLARE_ARRAY(BITSET_WORD *, live_out);
    DECLARE_ARRAY(BITSET_WORD *, live_in);
+
+   /* ir3_def_live_after: per block, built on first use, the ip of the last use
+    * of each definition name in that block (+1), so the query is a lookup
+    * rather than a walk of the rest of the block. 0 = not built yet, 1 = built,
+    * 2 = the block's ips are not increasing (walk as before).
+    */
+   struct ir3_last_use_table **last_use;
+   uint8_t *last_use_state;
 };
 
 typedef bool (*reg_filter_cb)(const struct ir3_register *);

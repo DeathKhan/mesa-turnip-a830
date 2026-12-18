@@ -43,6 +43,9 @@ struct tu_lrz_state
    bool force_late_z : 1;
    /* Continue using old LRZ state (LOAD_OP_LOAD of depth) */
    bool reuse_previous_state : 1;
+   /* the depth attachment is loaded with no LRZ worth reusing: LRZ starts
+    * empty for the pass's own draws (tu_lrz_tiling_begin) */
+   bool restart : 1;
    bool gpu_dir_set : 1;
 
    bool color_written_with_z_test : 1;

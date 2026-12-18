@@ -145,6 +145,8 @@ enum ir3_wavesize_option {
    IR3_SINGLE_ONLY,
    IR3_SINGLE_OR_DOUBLE,
    IR3_DOUBLE_ONLY,
+   /* Subgroups of half a single wave, emulated on single waves. */
+   IR3_HALF_ONLY,
 };
 
 /**
@@ -637,6 +639,23 @@ struct ir3_shader_options {
     * anywhere (e.g., as the target of alias.rt).
     */
    bool fragdata_dynamic_remap;
+
+   /* nx2android, the Adreno 830's firmware mesh path (tu_shader_create): no preamble for a firmware mesh kernel, whose constants
+    * c0-c3 the firmware sets for each chunk of workgroups (a preamble would read them once); fwmesh_vs: the pass-through vertex
+    * stage of a firmware mesh draw, whose inputs are decoded from the mesh outputs on chip (tu6_emit_vfd_dest)
+    */
+   bool no_preamble;
+   bool fwmesh_vs;
+   /* nx2android: immediates stay in the code instead of the constant file (whose only loader on the
+    * load_shader_consts_via_preamble generations is a preamble); set with no_preamble for graphics stages
+    * by default on those GPUs (tu_shader.cc tu_x_gfx_no_preamble)
+    */
+   bool no_imm_const;
+   /* nx2android: decide no_preamble + no_imm_const per variant (ir3_nir.c): a trial run of the preamble pass on a copy of
+    * the shader, kept when its preamble would hold at least ir3_x_preamble_min() instructions of work (what each invocation
+    * saves), else the shader has none. Graphics stages on the A830 by default (tu_shader.cc).
+    */
+   bool x_auto_preamble;
 };
 
 struct ir3_shader_output {
@@ -1001,6 +1020,11 @@ struct ir3_shader_variant {
 
    /* For when we don't have a shader, variant's copy of streamout state */
    struct ir3_stream_output_info stream_output;
+
+   /* nx2android IR3_X_HALFSPILL (ir3_shader.c create_variant): x_hs_try = this compile is the unmerged, spills-in-the-half-bank retry; x_spilled = RA
+    * spilled; x_hs_left = spill / reload instructions the half bank could not take (still private memory) */
+   bool x_hs_try, x_spilled;
+   unsigned x_hs_left;
 };
 
 static inline bool
@@ -1518,6 +1542,8 @@ ir3_shader_branchstack_hw(const struct ir3_shader_variant *v)
 
    return align(MIN2(v->branchstack, v->compiler->max_branchstack), 2);
 }
+
+void ir3_x_nocse_set(bool on);   /* nx2android IR3_X_HALFSPILL: no CSE in ir3's NIR loops on this thread (ir3_nir.c), for tu_shader_create's retry */
 
 ENDC;
 

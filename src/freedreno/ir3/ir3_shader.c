@@ -681,6 +681,34 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    if (!compile_variant(shader, v))
       goto fail;
 
+   /* nx2android IR3_X_HALFSPILL=1: a compute kernel that spilled tries the unmerged register file with its spills in the half bank (ir3_ra.c,
+    * ir3_lower_spill.c); kept only if nothing is left in private memory */
+   {
+      static int hs = -1;
+      if (hs < 0) { const char *e = getenv("IR3_X_HALFSPILL"); hs = e ? atoi(e) : 0; }   /* 1: kept when nothing is left in memory; 2: also when at least 30% fewer spill instructions are */
+      if (hs > 0 && v->x_spilled && v->mergedregs && ir3_shader_compute(v) && !v->binning) {
+         struct ir3_shader_variant *t = alloc_variant(shader, key, NULL, mem_ctx);
+         if (t) {
+            t->disasm_info.write_disasm = write_disasm;
+            t->mergedregs = false;
+            t->x_hs_try = true;
+            t->cs.force_linear_dispatch = v->cs.force_linear_dispatch;
+            t->cs.round_robin_mode = v->cs.round_robin_mode;
+            memcpy(t->local_size, v->local_size, sizeof(t->local_size));
+            t->local_size_variable = v->local_size_variable;
+            ir3_const_state_mut(t)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+            if (compile_variant(shader, t) && (t->x_hs_left == 0 || (hs >= 2 && t->x_hs_left * 10 <= v->x_hs_left * 7))) {
+               if (getenv("IR3_X_HALFSPILL_LOG"))
+                  mesa_logi("ir3 half bank: %s: spills kept in registers (%u -> %u instructions)", v->name, v->info.instrs_count, t->info.instrs_count);
+               ralloc_free(v);
+               v = t;
+            } else {
+               ralloc_free(t);
+            }
+         }
+      }
+   }
+
    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))
       goto fail;
 
@@ -1391,6 +1419,12 @@ ir3_shader_get_subgroup_size(const struct ir3_compiler *compiler,
       break;
    case IR3_DOUBLE_ONLY:
       *subgroup_size = *max_subgroup_size = compiler->info->threadsize_base * 2;
+      break;
+   case IR3_HALF_ONLY:
+      /* Half-wave subgroups are lowered onto single waves before anything
+       * else looks at the subgroup size.
+       */
+      *subgroup_size = *max_subgroup_size = compiler->info->threadsize_base;
       break;
    case IR3_SINGLE_OR_DOUBLE:
       /* For vertex stages, we know the wavesize will never be doubled.

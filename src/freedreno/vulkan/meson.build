@@ -49,6 +49,7 @@ libtu_files = files(
   'tu_image.cc',
   'tu_knl.cc',
   'tu_lrz.cc',
+  'tu_mesh.cc',
   'tu_nir_lower_demote_samples.cc',
   'tu_nir_lower_multiview.cc',
   'tu_nir_lower_ray_query.cc',
@@ -154,6 +155,15 @@ if tu_build_id != ''
   tu_flags += '-DTU_BUILD_ID_OVERRIDE="' + tu_build_id + '"'
 endif
 
+# nx2android: the pipeline cache is named by a hash of the sources that decide compiled code (tu_codegen_id.py), not by the library build id
+tu_codegen_id = custom_target(
+  'tu_codegen_id.h',
+  input: 'tu_codegen_id.py',
+  output: 'tu_codegen_id.h',
+  command: [prog_python, '@INPUT@', '@OUTPUT@', dir_source_root],
+  build_always_stale: true,
+)
+
 tu_tracepoints = custom_target(
   'tu_tracepoints.[ch]',
   input: 'tu_tracepoints.py',
@@ -201,7 +211,7 @@ endif
 
 libvulkan_freedreno = shared_library(
   'vulkan_freedreno',
-  [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+  [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, tu_codegen_id, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
   include_directories : libtu_includes,
   link_with : [
     libfreedreno_ir3,

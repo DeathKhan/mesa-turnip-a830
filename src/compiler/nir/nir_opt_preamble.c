@@ -272,6 +272,8 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
    switch (instr->type) {
    case nir_instr_type_tex: {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (ctx->options->disallow_txs && tex->op == nir_texop_txs)
+         return false;
       /* See note below about derivatives. We have special code to convert tex
        * to txd, though, because it's a common case.
        */

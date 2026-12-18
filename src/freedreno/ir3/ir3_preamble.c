@@ -33,18 +33,26 @@ ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so)
 
    struct ir3_builder build = ir3_builder_at(ir3_before_block(preamble_start));
 
+   /* Chain batches so ir3_sched does not hoist all immediate movs live at once
+    * and overflow the 32-scalar shared register file into GPRs (killing early_preamble).
+    */
+   struct ir3_instruction *prev_stc = NULL;
    for (unsigned i = 0; i < imms->count; i += 4) {
       unsigned components = MIN2(imms->count - i, 4);
       struct ir3_instruction *movs[4];
 
       for (unsigned c = 0; c < components; c++) {
          movs[c] = create_immed_shared(&build, imms->values[i + c], true);
+         if (prev_stc)
+            ir3_instr_add_dep(movs[c], prev_stc);
       }
 
       struct ir3_instruction *src =
          ir3_create_collect(&build, movs, components);
+      if (prev_stc)
+         ir3_instr_add_dep(src, prev_stc);
       unsigned dst = ir3_const_imm_index_to_reg(consts, i);
-      ir3_store_const(so, &build, src, dst);
+      prev_stc = ir3_store_const(so, &build, src, dst);
    }
 
    return true;

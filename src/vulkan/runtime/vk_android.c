@@ -682,6 +682,8 @@ vk_android_get_ahb_layout(
       .handle = handle,
       .pixel_stride = description.stride,
       .hal_format = description.format,
+      .width = (int)description.width,
+      .height = (int)description.height,
    };
 
    return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
@@ -1100,11 +1102,22 @@ get_ahb_buffer_format_properties2(
       .handle = AHardwareBuffer_getNativeHandle(buffer),
       .pixel_stride = desc.stride,
       .hal_format = desc.format,
+      .width = (int)desc.width,
+      .height = (int)desc.height,
    };
 
    struct u_gralloc_buffer_basic_info info;
    if (u_gralloc_get_buffer_basic_info(vk_android_get_ugralloc(), &gr_handle,
                                        &info) != 0) {
+      /* what the buffer is, for the next vendor format to add (u_gralloc_fallback.c qti_nv12_buffer_info) */
+      const native_handle_t *nh = gr_handle.handle;
+      char ints[512]; int k = 0;
+      for (int i = 0; nh && i < nh->numFds + nh->numInts && i < 40 && k < 480; i++)
+         k += snprintf(ints + k, sizeof ints - k, " %x", (unsigned)nh->data[i]);
+      ints[k] = 0;
+      mesa_loge("AHB not described by gralloc: format %u (0x%x) usage 0x%" PRIx64 " %ux%u stride %u layers %u; native handle %d fds %d ints:%s",
+                desc.format, desc.format, desc.usage, desc.width, desc.height, desc.stride, desc.layers,
+                nh ? nh->numFds : -1, nh ? nh->numInts : -1, ints);
       mesa_loge("Failed to get u_gralloc_buffer_basic_info");
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }

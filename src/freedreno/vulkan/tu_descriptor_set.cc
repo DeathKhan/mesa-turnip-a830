@@ -155,6 +155,17 @@ tu_CreateDescriptorSetLayout(
    set_layout->flags = pCreateInfo->flags;
    set_layout->vk.destroy = tu_descriptor_set_layout_destroy;
 
+   for (const VkBaseInStructure *ext = (const VkBaseInStructure *) pCreateInfo->pNext;
+        ext; ext = ext->pNext) {
+      if ((uint32_t) ext->sType != TU_X_STYPE_UBO_REGS)
+         continue;
+      const struct tu_x_ubo_regs *regs = (const struct tu_x_ubo_regs *) ext;
+      for (uint32_t i = 0; i < regs->n && i < ARRAY_SIZE(regs->binding); i++) {
+         if (regs->binding[i] < TU_X_UBO_BINDINGS && regs->reg[i] < TU_X_UBO_SLOTS)
+            set_layout->x_ubo_reg[regs->binding[i]] = 1 + regs->reg[i];
+      }
+   }
+
    /* We just allocate all the immutable samplers at the end of the struct */
    struct tu_sampler *samplers =
       reinterpret_cast<struct tu_sampler *>(&set_layout->binding[num_bindings]);
@@ -267,6 +278,7 @@ tu_CreateDescriptorSetLayout(
       uint32_t size =
          ALIGN_POT(set_layout->binding[b].array_size * set_layout->binding[b].size, 4 * FDL6_TEX_CONST_DWORDS);
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
+         set_layout->vk.dynamic_descriptor_count += binding->descriptorCount;
          dynamic_offset_size += size;
       } else {
          set_layout->size += size;
@@ -278,6 +290,9 @@ tu_CreateDescriptorSetLayout(
    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
 
    set_layout->dynamic_offset_size = dynamic_offset_size;
+   if (tu_x_dyn_slots() && dynamic_offset_size > tu_x_dyn_slots())
+      mesa_loge("tu: a set layout has %u bytes of dynamic descriptors, over the fixed slot of %u (TU_X_DYN_SLOTS=0 turns the slots off)",
+                dynamic_offset_size, tu_x_dyn_slots());
 
    if (pCreateInfo->flags &
        VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) {
@@ -500,6 +515,8 @@ blake3_update_descriptor_set_layout(blake3_hasher *ctx,
                                   const struct tu_descriptor_set_layout *layout)
 {
    BLAKE3_UPDATE_VALUE(ctx, layout->has_variable_descriptors);
+   /* (the shaders compiled against it differ with it) */
+   _mesa_blake3_update(ctx, layout->x_ubo_reg, sizeof(layout->x_ubo_reg));
 
    for (uint16_t i = 0; i < layout->binding_count; i++)
       blake3_update_descriptor_set_binding_layout(ctx, &layout->binding[i],
@@ -653,7 +670,8 @@ tu_descriptor_set_create(struct tu_device *device,
 
       if (!pool->host_memory_base) {
          uint64_t pool_vma_offset =
-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
+            util_vma_heap_alloc(&pool->bo_heap, set->size,
+                                TU_DESCRIPTOR_SET_ALIGNMENT);
          if (!pool_vma_offset) {
             vk_object_free(&device->vk, NULL, set);
             if (pool->bo_heap.free_size >= set->size)
@@ -804,8 +822,7 @@ tu_CreateDescriptorPool(VkDevice _device,
       pool->host_memory_end = reinterpret_cast<uint8_t*>(pool) + size;
    } else {
       if (bo_size) {
-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
-                            bo_size + TU_POOL_HEAP_OFFSET);
+         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET, bo_size);
          pool->bo_heap.alloc_high = false;
       }
    }
@@ -901,8 +918,8 @@ tu_ResetDescriptorPool(VkDevice _device,
 
    if (!pool->host_memory_base && pool->size) {
       util_vma_heap_finish(&pool->bo_heap);
-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
-                         pool->size + TU_POOL_HEAP_OFFSET);
+      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET, pool->size);
+      pool->bo_heap.alloc_high = false;
    }
 
    pool->entry_count = 0;

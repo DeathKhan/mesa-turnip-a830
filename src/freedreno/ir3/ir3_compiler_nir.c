@@ -3216,6 +3216,15 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       }
       break;
    }
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+      /* nx2android: Turnip does not offer VK_EXT_fragment_shader_interlock (the
+       * hardware has no ordered critical section ir3 knows of), but a shader that
+       * uses it anyway, as translated Switch shaders do (Mario Party Superstars:
+       * 7 fragment shaders), stopped the compile here and crashed the process.
+       * The section runs unordered instead; the barriers around it stay.
+       */
+      break;
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
    case nir_intrinsic_terminate:
@@ -3650,6 +3659,24 @@ tex_info(nir_tex_instr *tex, unsigned *flagsp, unsigned *coordsp)
  * or immediate (in which case it will get lowered later to a non .s2en
  * version of the tex instruction which encode tex/samp as immediates:
  */
+/* True when a bindless tex handle varies across the wave without the shader
+ * saying so (see get_tex_samp_tex_src).
+ */
+static bool
+tex_handle_is_divergent(nir_tex_instr *tex)
+{
+   static const nir_tex_src_type types[] = {
+      nir_tex_src_texture_handle, nir_tex_src_sampler_handle,
+      nir_tex_src_texture_2_handle,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
+      int idx = nir_tex_instr_src_index(tex, types[i]);
+      if (idx >= 0 && nir_src_is_divergent(&tex->src[idx].src))
+         return true;
+   }
+   return false;
+}
+
 static struct tex_src_info
 get_tex_samp_tex_src(struct ir3_context *ctx, nir_tex_instr *tex)
 {
@@ -3669,8 +3696,19 @@ get_tex_samp_tex_src(struct ir3_context *ctx, nir_tex_instr *tex)
                                    texture2_idx >= 0 ? &tex->src[texture2_idx].src : NULL,
                                    sampler2_idx >= 0 ? &tex->src[sampler2_idx].src : NULL);
 
+      /* A divergent handle needs .nonuniform even when the shader did not
+       * mark it NonUniform: without the flag the GPU takes one fiber's
+       * descriptor for the whole wave.  Shaders translated from other APIs
+       * (NVN's bindless texture tables indexed by per-pixel data, as in
+       * Tomodachi Life's terrain material IDs) index descriptor arrays with
+       * divergent values and never decorate them; Qualcomm's driver samples
+       * each fiber's own texture there, and so do we now.  The analysis is
+       * the one ir3_context_init ran last, so a uniform index keeps the
+       * plain encoding.
+       */
       if (tex->texture_non_uniform || tex->sampler_non_uniform ||
-          tex->texture_2_non_uniform || tex->sampler_2_non_uniform)
+          tex->texture_2_non_uniform || tex->sampler_2_non_uniform ||
+          tex_handle_is_divergent(tex))
          info.flags |= IR3_INSTR_NONUNIF;
    } else {
       info.flags |= IR3_INSTR_S2EN;
@@ -3796,6 +3834,52 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
       }
    }
 
+   /* An implicit-LOD sample whose handle is divergent runs .nonuniform: the
+    * GPU repeats the sample once per distinct descriptor with only the
+    * fibers using it enabled.  Its derivatives then come from quads with
+    * disabled neighbours, so a quad that straddles two descriptors (every
+    * material boundary of an indexed terrain) gets a garbage LOD and
+    * samples a tiny mip: one-pixel dark or tinted seams along the
+    * boundaries.  Take the derivatives first, with the whole quad, and
+    * sample with explicit gradients; a bias scales them by 2^bias.
+    */
+   bool divergent_grad = false;
+   struct ir3_instruction *div_ddx[3], *div_ddy[3];
+   if (ctx->so->type == MESA_SHADER_FRAGMENT &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+       !has_lod && !has_proj && !ddx && coord &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE &&
+       !(tex->texture_non_uniform || tex->sampler_non_uniform) &&
+       tex_handle_is_divergent(tex)) {
+      unsigned ncoord = tex->coord_components - (tex->is_array ? 1 : 0);
+      if (ncoord >= 1 && ncoord <= 3) {
+         type_t dtype = is_half(coord[0]) ? TYPE_F16 : TYPE_F32;
+         struct ir3_instruction *scale = NULL;
+         if (has_bias) {
+            scale = ir3_EXP2(b, lod, 0);
+            if (dtype == TYPE_F16 && !is_half(scale))
+               scale = ir3_COV(b, scale, TYPE_F32, TYPE_F16);
+            else if (dtype == TYPE_F32 && is_half(scale))
+               scale = ir3_COV(b, scale, TYPE_F16, TYPE_F32);
+         }
+         for (unsigned c = 0; c < ncoord; c++) {
+            div_ddx[c] = ir3_DSX(b, coord[c], 0);
+            div_ddx[c]->cat5.type = dtype;
+            div_ddy[c] = ir3_DSY(b, coord[c], 0);
+            div_ddy[c]->cat5.type = dtype;
+            if (scale) {
+               div_ddx[c] = ir3_MUL_F(b, div_ddx[c], 0, scale, 0);
+               div_ddy[c] = ir3_MUL_F(b, div_ddy[c], 0, scale, 0);
+            }
+         }
+         ddx = div_ddx;
+         ddy = div_ddy;
+         has_bias = false;
+         lod = NULL;
+         divergent_grad = true;
+      }
+   }
+
    switch (tex->op) {
    case nir_texop_tex_prefetch:
       compile_assert(ctx, !has_bias);
@@ -3818,10 +3902,10 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
       }
       FALLTHROUGH;
    case nir_texop_tex:
-      opc = has_lod ? OPC_SAML : OPC_SAM;
+      opc = divergent_grad ? OPC_SAMGQ : has_lod ? OPC_SAML : OPC_SAM;
       break;
    case nir_texop_txb:
-      opc = OPC_SAMB;
+      opc = divergent_grad ? OPC_SAMGQ : OPC_SAMB;
       break;
    case nir_texop_txl:
       opc = OPC_SAML;
@@ -3926,7 +4010,7 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
    }
 
    /* pad to 4, then ddx/ddy: */
-   if (tex->op == nir_texop_txd) {
+   if (tex->op == nir_texop_txd || divergent_grad) {
       while (nsrc0 < 4)
          src0[nsrc0++] = create_immed_typed(b, fui(0.0), coord_pad_type);
       for (i = 0; i < coords; i++)
@@ -5785,7 +5869,7 @@ is_noop_subreg_move(struct ir3_instruction *instr)
 static bool
 ir3_remove_noop_subreg_moves(struct ir3 *ir)
 {
-   if (!ir->compiler->mergedregs) {
+   if (!ir->compiler->mergedregs || ir->x_unmerged) {
       return false;
    }
 

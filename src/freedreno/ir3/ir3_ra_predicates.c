@@ -469,9 +469,16 @@ init_block_liveness(struct ra_predicates_ctx *ctx, struct ir3_block *block)
              */
             if (BITSET_TEST(live_in, pred_def->def->name))
                *cur_def = *pred_def;
-         } else if (cur_def->def != pred_def->def) {
+         } else if (cur_def->def != pred_def->def ||
+                    cur_def->reloaded_def != pred_def->reloaded_def) {
             /* Different predecessors have different live-out defs in reg so we
-             * cannot use it as live-in.
+             * cannot use it as live-in. The same def reloaded by different
+             * clones counts as different too: a clone made in one predecessor's
+             * branch does not dominate this block, and a use here that names it
+             * is invalid SSA (ir3_validate after RA; seen in mesh kernels of
+             * Ocarina of Time, where the use in a later if under the same
+             * condition named the clone made inside the first if). The use
+             * reloads it instead.
              */
             cur_def->def = NULL;
             cur_def->reloaded_def = NULL;

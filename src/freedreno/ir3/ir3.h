@@ -643,6 +643,13 @@ struct ir3 {
    struct ir3_compiler *compiler;
    mesa_shader_stage type;
 
+   /* nx2android IR3_X_HALFSPILL (ir3_ra.c, ir3_lower_spill.c): spills kept in half registers x_hs_base..x_hs_cap-1 (half components), reloads
+    * widened through full component x_hs_tmp */
+   bool x_hs;
+   unsigned x_hs_base, x_hs_cap, x_hs_tmp, x_hs_off0, x_hs_left;
+   bool x_unmerged;   /* the variant's own mergedregs is off (per-kernel half bank) */
+     /* x_hs_off0: the first spill slot's byte offset */
+
    /* Ralloc linear context we use for instructions and regs, to reduce
     * allocation overhead and pack better than using ralloc directly.
     */
@@ -1070,6 +1077,7 @@ struct ir3_block *ir3_dominance_lca(struct ir3_block *b1, struct ir3_block *b2);
 
 struct ir3_shader_variant;
 
+unsigned ir3_x_hs_pack_slots(struct ir3 *ir, unsigned off0);   /* nx2android IR3_X_HALFSPILL, ir3_lower_spill.c */
 struct ir3 *ir3_create(struct ir3_compiler *compiler,
                        struct ir3_shader_variant *v);
 void ir3_destroy(struct ir3 *shader);

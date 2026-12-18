@@ -146,6 +146,7 @@ struct tu_physical_device
 
    bool has_cached_coherent_memory;
    bool has_cached_non_coherent_memory;
+   bool has_host_ptr_import;
    /* Index for device local, host-coherent, host-cached memory.
     * Only set to positive index when overwriting device-local, uncached memory
     */
@@ -314,6 +315,9 @@ struct tu_virtio_device;
 struct tu_device
 {
    struct vk_device vk;
+
+   /* nx2android's firmware mesh draws (tu_x_fwmesh_draw): their rings, made at the first one */
+   struct tu_bo *fwmesh_bo;
    struct tu_instance *instance;
 
    struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
@@ -381,6 +385,12 @@ struct tu_device
 
    /* Lazily allocated, protected by the device mutex. */
    struct tu_bo *tess_bo;
+
+   /* Mesh shading emulation state, created with the first mesh pipeline and
+    * protected by the device mutex.
+    */
+   struct tu_bo *mesh_ring;
+   struct tu_shader *mesh_setup;
 
    struct ir3_shader_variant *global_shader_variants[GLOBAL_SH_COUNT];
    struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];

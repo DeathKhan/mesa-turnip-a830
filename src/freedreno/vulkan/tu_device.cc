@@ -56,6 +56,8 @@
 
 uint64_t os_page_size = 4096;
 
+#include "tu_codegen_id.h"
+
 static bool
 tu_device_get_build_id(blake3_hasher *ctx)
 {
@@ -70,6 +72,22 @@ tu_device_get_build_id(blake3_hasher *ctx)
       return true;
    }
 #else
+   /* nx2android: the hash of the sources that decide what compiles produce
+    * (tu_codegen_id.py; the IR3_X / TU_X codegen options are hashed in on top
+    * in tu_device_get_cache_uuid and tu_hash_shaders): a driver build that
+    * changes none of them keeps the pipeline cache, so a driver swap no longer
+    * throws away the warm pass's work. TU_X_CACHE_ID=build: the library's build
+    * id, as upstream.
+    */
+   static int by_build = -1;
+   if (by_build < 0) {
+      const char *e = getenv("TU_X_CACHE_ID");
+      by_build = e && !strcmp(e, "build");
+   }
+   if (!by_build) {
+      _mesa_blake3_update(ctx, TU_CODEGEN_ID, strlen(TU_CODEGEN_ID));
+      return true;
+   }
    return disk_cache_get_function_identifier(reinterpret_cast<void *>(tu_device_get_build_id), ctx);
 #endif
 }
@@ -102,6 +120,86 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
    device->compiler_options.compute_round_robin = TU_DEBUG(COMPUTE_ROUND_ROBIN);
 }
 
+/* nx2android, TU_X_PREAMBLE=0 (the environment, a game's choice): shaders are
+ * compiled without a preamble. On this generation (load_shader_consts_via_preamble)
+ * a shader's constants, the uniform buffer ranges ir3 lifts into them and the
+ * expressions hoisted over them are all loaded by a preamble the GPU runs for
+ * every draw whose state changed, in each stage. A game of many small draws pays
+ * for that per draw: Donkey Kong Bananza's hub on an Adreno 830, 7,650 draws a
+ * frame, 17.2 ms of GPU work a frame with preambles, 15.4 ms without the hoisted
+ * part and the lifted ranges (IR3_DBG_NOPREAMBLE, IR3_DBG_NOUBOOPT) and 14.75 ms
+ * with the immediates kept in the code as well (IR3_DBG_NOIMMCONST: its main
+ * fragment shader 868 -> 898 instructions, no preamble left). The shaders then
+ * read uniform buffers where they use them, so a game of few, heavy draws is
+ * better off with the preamble: the default stays as it was.
+ */
+static bool
+tu_x_no_preamble(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("TU_X_PREAMBLE");
+      v = e && e[0] == '0';
+   }
+   return v;
+}
+
+/* The default since the unified build (claude/turnip-unified): vertex, geometry and fragment
+ * shaders have no preamble on the generations that load constants through it, compute shaders
+ * keep theirs. A graphics preamble runs again for every draw whose state changed, which games of
+ * many draws pay for each draw, while what it hoists is a few instructions a vertex or pixel; a
+ * compute preamble runs once a dispatch. TU_X_PREAMBLE=1: preambles everywhere (upstream);
+ * TU_X_PREAMBLE=0: none anywhere (the measurement switch of ef15d3984cb).
+ */
+/* nx2android: compile a shader's safe-constlen variant at the first link that picks it instead of with the shader
+ * (tu_shader.cc tu_shader_get_safe_variant); TU_X_LAZY_SAFE=0: with the shader, as upstream.
+ */
+extern "C" bool
+tu_x_lazy_safe(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("TU_X_LAZY_SAFE");
+      v = !(e && e[0] == '0');
+   }
+   return v;
+}
+
+extern "C" bool
+tu_x_gfx_no_preamble(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("TU_X_PREAMBLE");
+      v = !(e && e[0] == '1');
+   }
+   return v;
+}
+
+/* Measured offline (ir3 statistics over the ports' bundles, 2026-11-20; the trial counts NIR instructions, so the ir3 growth of
+ * a dropped shader is larger than its NIR share: the driver parameters, immediates and descriptor prefetches it loses):
+ *   port        preambles dropped   dropped shaders' growth   all shaders   (every graphics preamble dropped)
+ *   Tomodachi   64.9%               11.9%                     +5.4%         (+30.2%)
+ *   Arceus       1.2%               15.6%                     +0.1%         (+60.7%)
+ *   ACNH        53.8%               11.5%                     +3.2%         (+22.9%)
+ *   SMO         67.0%               11.8%                     +7.2%         (+31.5%)
+ * (IR3_X_PREAMBLE_PCT=5: Tomodachi 46.7% dropped, +3.5% in all; =3: 35.6%, +2.3%.) The commit message of 6ebd77c8ed3 gave the
+ * dropped shaders' growth as 4-5.5%: that was the ir3-based estimate, not what the NIR trial does.
+ * With tu_x_gfx_no_preamble: 1 = each graphics shader keeps its preamble when it hoists at least IR3_X_PREAMBLE_MIN
+ * instructions (ir3 x_auto_preamble, the default: a 174k-instruction Super Mario Odyssey fragment shader grows by 63%
+ * without one), 0 = no graphics preamble at all (TU_X_PREAMBLE=g)
+ */
+extern "C" bool
+tu_x_gfx_auto_preamble(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("TU_X_PREAMBLE");
+      v = !(e && e[0] == 'g');
+   }
+   return v;
+}
+
 static int
 tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
 {
@@ -123,6 +221,13 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
    _mesa_blake3_update(&ctx, &device->compiler_options,
                        sizeof(device->compiler_options));
+   {
+      /* (shaders compiled with and without it differ) */
+      unsigned x = tu_x_drawid_desc() | (tu_x_no_preamble() ? 0x100 : 0) |
+                   (tu_x_gfx_no_preamble() ? 0x800 : 0) | (tu_x_gfx_auto_preamble() ? 0x1000 : 0) |
+                   (tu_x_ubo_state() ? 0x600 : 0);   /* (0x400: the mesh path's shaders left out) */
+      _mesa_blake3_update(&ctx, &x, sizeof(x));
+   }
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -192,11 +297,31 @@ is_kgsl(struct tu_instance *instance)
    return strcmp(instance->knl->name, "kgsl") == 0;
 }
 
+/* Mesh and task shaders are emulated with compute dispatches inside
+ * sysmem render passes.
+ */
+static bool
+tu_has_mesh_shader(const struct tu_physical_device *device)
+{
+   return device->info->chip >= 7 &&
+          device->info->cs_shared_mem_size >= 32 * 1024;
+}
+
 static uint32_t
 tu_subgroup_size(const struct tu_physical_device *device)
 {
    return device->info->threadsize_base *
           (device->expose_double_threadsize ? 2 : 1);
+}
+
+/* Subgroups of half a wave are emulated on top of the hardware subgroup
+ * operations.
+ */
+static uint32_t
+tu_min_subgroup_size(const struct tu_physical_device *device)
+{
+   return device->info->threadsize_base /
+          (device->info->props.has_getfiberid ? 2 : 1);
 }
 
 static void
@@ -341,6 +466,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_memory_host = device->has_host_ptr_import,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
@@ -366,6 +492,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
+      .EXT_mesh_shader = tu_has_mesh_shader(device),
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
@@ -821,6 +948,13 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->memoryMapRangePlaced = false;
    features->memoryUnmapReserve = true;
 
+   /* VK_EXT_mesh_shader */
+   features->taskShader = tu_has_mesh_shader(pdevice);
+   features->meshShader = tu_has_mesh_shader(pdevice);
+   features->multiviewMeshShader = false;
+   features->primitiveFragmentShadingRateMeshShader = false;
+   features->meshShaderQueries = false;
+
    /* VK_EXT_multi_draw */
    features->multiDraw = true;
 
@@ -985,8 +1119,18 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
                                     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+   if (tu_has_mesh_shader(pdevice)) {
+      p->subgroupSupportedStages |=
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   }
    if (pdevice->info->props.has_getfiberid) {
-      p->subgroupSupportedStages |= VK_SHADER_STAGE_ALL_GRAPHICS;
+      /* Not the geometry stage: the hardware runs a geometry shader once for
+       * each vertex it may emit, so its fibers are those runs of a few
+       * primitives, not invocations a ballot or a shuffle could mean
+       * anything across.
+       */
+      p->subgroupSupportedStages |=
+         VK_SHADER_STAGE_ALL_GRAPHICS & ~VK_SHADER_STAGE_GEOMETRY_BIT;
       p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_QUAD_BIT;
    }
    p->subgroupQuadOperationsInAllStages = pdevice->info->props.has_getfiberid;
@@ -1001,6 +1145,9 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
    p->maxPerSetDescriptors = MAX_SET_SIZE / (2 * FDL6_TEX_CONST_DWORDS * 4);
    /* Our buffer size fields allow only this much */
    p->maxMemoryAllocationSize = 0xFFFFFFFFull;
+
+   /* VK_EXT_external_memory_host */
+   p->minImportedHostPointerAlignment = os_page_size;
 
 }
 
@@ -1028,6 +1175,12 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
       .subminor = 6,
       .patch = 1,
    };
+
+   if (TU_DEBUG(DECK_EMU)) {
+      p->driverID = VK_DRIVER_ID_MESA_RADV;
+      memset(p->driverName, 0, sizeof(p->driverName));
+      snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "radv");
+   }
 
    p->denormBehaviorIndependence =
       VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
@@ -1110,18 +1263,19 @@ static void
 tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
                                       struct vk_properties *p)
 {
-   p->minSubgroupSize = pdevice->info->threadsize_base;
+   p->minSubgroupSize = tu_min_subgroup_size(pdevice);
    p->maxSubgroupSize = tu_subgroup_size(pdevice);
-   p->maxComputeWorkgroupSubgroups = pdevice->info->max_waves;
+   p->maxComputeWorkgroupSubgroups = pdevice->info->max_waves *
+      pdevice->info->threadsize_base / p->minSubgroupSize;
    /* Only compute and fragment shaders can run with a doubled wave size, the
-    * geometry stages always run at threadsize_base.  So when we expose more
-    * than one possible subgroup size we can't honor a required subgroup size
-    * in those stages.
+    * geometry stages always run at threadsize_base.  So when we expose the
+    * doubled size we can't honor a required subgroup size in those stages.
     */
    p->requiredSubgroupSizeStages =
-      p->minSubgroupSize == p->maxSubgroupSize
+      !pdevice->expose_double_threadsize
          ? VK_SHADER_STAGE_ALL
-         : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+         : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT);
 
    p->maxInlineUniformBlockSize = MAX_INLINE_UBO_RANGE;
    p->maxPerStageDescriptorInlineUniformBlocks = MAX_INLINE_UBOS;
@@ -1330,6 +1484,11 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->deviceID = pdevice->dev_id.chip_id;
    props->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 
+   if (TU_DEBUG(DECK_EMU)) {
+      props->vendorID = 0x1002;
+      props->deviceID = 0x163F;
+   }
+
    /* Vulkan 1.4 */
    props->dynamicRenderingLocalReadDepthStencilAttachments = true;
    props->dynamicRenderingLocalReadMultisampledAttachments = true;
@@ -1345,6 +1504,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
             (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) ?
             pdevice->instance->drirc.debug.force_vk_devicename : pdevice->name);
    memcpy(props->pipelineCacheUUID, pdevice->cache_uuid, VK_UUID_SIZE);
+
+   if (TU_DEBUG(DECK_EMU)) {
+      strcpy(props->deviceName, "AMD Custom GPU 0405 (RADV VANGOGH)");
+   }
 
    tu_get_physical_device_properties_1_1(pdevice, props);
    tu_get_physical_device_properties_1_2(pdevice, props);
@@ -1453,6 +1616,44 @@ tu_get_properties(struct tu_physical_device *pdevice,
    /* VK_EXT_map_memory_placed */
    os_get_page_size(&os_page_size);
    props->minPlacedMemoryMapAlignment = os_page_size;
+
+   /* VK_EXT_mesh_shader */
+   props->maxTaskWorkGroupTotalCount = 1u << 22;
+   props->maxTaskWorkGroupCount[0] = 65535;
+   props->maxTaskWorkGroupCount[1] = 65535;
+   props->maxTaskWorkGroupCount[2] = 65535;
+   props->maxTaskWorkGroupInvocations = 128;
+   props->maxTaskWorkGroupSize[0] = 128;
+   props->maxTaskWorkGroupSize[1] = 128;
+   props->maxTaskWorkGroupSize[2] = 128;
+   props->maxTaskPayloadSize = 16384;
+   props->maxTaskSharedMemorySize = 32768;
+   props->maxTaskPayloadAndSharedMemorySize = 32768;
+   props->maxMeshWorkGroupTotalCount = 1u << 22;
+   props->maxMeshWorkGroupCount[0] = 65535;
+   props->maxMeshWorkGroupCount[1] = 65535;
+   props->maxMeshWorkGroupCount[2] = 65535;
+   props->maxMeshWorkGroupInvocations = 128;
+   props->maxMeshWorkGroupSize[0] = 128;
+   props->maxMeshWorkGroupSize[1] = 128;
+   props->maxMeshWorkGroupSize[2] = 128;
+   props->maxMeshSharedMemorySize = 28672;
+   props->maxMeshPayloadAndSharedMemorySize = 16384 + 28672;
+   props->maxMeshOutputMemorySize = 32768;
+   props->maxMeshPayloadAndOutputMemorySize = 16384 + 32768;
+   props->maxMeshOutputComponents = 128;
+   props->maxMeshOutputVertices = 256;
+   props->maxMeshOutputPrimitives = 256;
+   props->maxMeshOutputLayers = 8;
+   props->maxMeshMultiviewViewCount = 1;
+   props->meshOutputPerVertexGranularity = 1;
+   props->meshOutputPerPrimitiveGranularity = 1;
+   props->maxPreferredTaskWorkGroupInvocations = 64;
+   props->maxPreferredMeshWorkGroupInvocations = 128;
+   props->prefersLocalInvocationVertexOutput = true;
+   props->prefersLocalInvocationPrimitiveOutput = true;
+   props->prefersCompactVertexOutput = true;
+   props->prefersCompactPrimitiveOutput = true;
 
    /* VK_EXT_multi_draw */
    props->maxMultiDrawCount = 2048;
@@ -2897,6 +3098,10 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       vk_device_dispatch_table_from_entrypoints(
          &dispatch_table, &tu_device_entrypoints_a8xx, false);
    }
+   
+   /* HACK: disable concurrent binning for now (gen8); TU_DEBUG=forcecb keeps it on, to measure it */
+   if (!(tu_env.debug & TU_DEBUG_FORCE_CONCURRENT_BINNING))
+      tu_env.debug |= TU_DEBUG_NO_CONCURRENT_BINNING;
 
    vk_device_dispatch_table_from_entrypoints(
       &dispatch_table, &wsi_device_entrypoints, false);
@@ -3048,6 +3253,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       };
       device->compiler = ir3_compiler_create(
          NULL, &physical_device->dev_id, physical_device->info, &ir3_options);
+      if (tu_x_no_preamble())
+         ir3_shader_debug = (enum ir3_shader_debug)(ir3_shader_debug | IR3_DBG_NOPREAMBLE |
+                                                    IR3_DBG_NOUBOOPT | IR3_DBG_NOIMMCONST);
    }
    if (!device->compiler) {
       result = vk_startup_errorf(physical_device->instance,
@@ -3403,6 +3611,11 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    tu_destroy_empty_shaders(device);
 
+   if (device->mesh_setup)
+      vk_pipeline_cache_object_unref(&device->vk, &device->mesh_setup->base);
+   if (device->mesh_ring)
+      tu_bo_finish(device, device->mesh_ring);
+
    tu_destroy_dynamic_rendering(device);
 
    vk_meta_device_finish(&device->vk, &device->meta);
@@ -3673,7 +3886,8 @@ _tu_destroy_memory(struct tu_device *device,
                   struct tu_device_memory *mem)
 {
    if (mem->bo) {
-      p_atomic_add(&device->physical_device->heap.used, -mem->bo->size);
+      if (!mem->bo->host_ptr)
+         p_atomic_add(&device->physical_device->heap.used, -mem->bo->size);
       tu_bo_finish(device, mem->bo);
    }
 
@@ -3773,13 +3987,24 @@ tu_AllocateMemory(VkDevice _device,
 
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   const VkImportMemoryHostPointerInfoEXT *host_ptr_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
 
    const VkBufferDeviceAddressAlignmentAllocateInfoVALVE *align_info =
       vk_find_struct_const(pAllocateInfo->pNext,
                            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
    uint64_t alignment = align_info ? align_info->alignment : 0;
 
-   if (fd_info && fd_info->handleType) {
+   if (host_ptr_info && host_ptr_info->handleType) {
+      assert(host_ptr_info->handleType ==
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT);
+      if (((uintptr_t) host_ptr_info->pHostPointer | pAllocateInfo->allocationSize) &
+          (os_page_size - 1))
+         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      else
+         result = tu_bo_init_host_ptr(device, &mem->bo, host_ptr_info->pHostPointer,
+                                      pAllocateInfo->allocationSize);
+   } else if (fd_info && fd_info->handleType) {
       assert(fd_info->handleType ==
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
              fd_info->handleType ==
@@ -3844,7 +4069,9 @@ tu_AllocateMemory(VkDevice _device,
    }
 
    if (result == VK_SUCCESS && !mem->lazy) {
-      result = tu_add_to_heap(device, mem->bo);
+      /* Imported host memory belongs to the application; it is not GPU heap usage. */
+      if (!mem->bo->host_ptr)
+         result = tu_add_to_heap(device, mem->bo);
       mem->iova = mem->bo->iova;
    }
 
@@ -4512,6 +4739,33 @@ tu_GetMemoryFdKHR(VkDevice _device,
       tu_bo_set_metadata(device, memory->bo, &metadata, sizeof(metadata));
    }
 
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetMemoryHostPointerPropertiesEXT(
+   VkDevice _device,
+   VkExternalMemoryHandleTypeFlagBits handleType,
+   const void *pHostPointer,
+   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   const struct tu_physical_device *pdev = device->physical_device;
+
+   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       !pdev->has_host_ptr_import)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   /* Imports are IO-coherent and cached, so only offer the matching types. */
+   const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+   uint32_t bits = 0;
+   for (uint32_t i = 0; i < pdev->memory.non_lazy_type_count; i++) {
+      if ((pdev->memory.types[i] & want) == want)
+         bits |= 1u << i;
+   }
+   pMemoryHostPointerProperties->memoryTypeBits = bits;
    return VK_SUCCESS;
 }
 

@@ -28,11 +28,18 @@
  */
 #define MAX_SET_SIZE ((1 << 28) * 4)
 
-/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
- * ensure we can allocate the entire BO without hitting zero. The actual
- * amount doesn't matter.
+/* Descriptor sets have to start on a 64-byte boundary: the low 6 bits of
+ * set_iova hold the bindless descriptor size and are masked off when the
+ * address is used.
  */
-#define TU_POOL_HEAP_OFFSET 32
+#define TU_DESCRIPTOR_SET_ALIGNMENT (4 * FDL6_TEX_CONST_DWORDS)
+
+/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+ * ensure we can allocate the entire BO without hitting zero. The heap aligns
+ * heap addresses, not BO offsets, so the offset has to be a multiple of
+ * TU_DESCRIPTOR_SET_ALIGNMENT.
+ */
+#define TU_POOL_HEAP_OFFSET 64
 
 struct tu_descriptor_set_binding_layout
 {
@@ -93,6 +100,11 @@ struct tu_descriptor_set_layout
    bool has_inline_uniforms;
 
    struct tu_bo *embedded_samplers;
+
+   /* TU_X_UBO_STATE, struct tu_x_ubo_regs: 1 + the host's register of each
+    * dynamic uniform buffer binding, 0 where it gave none
+    */
+   uint8_t x_ubo_reg[TU_X_UBO_BINDINGS];
 
    /* Bindings in this descriptor set */
    struct tu_descriptor_set_binding_layout binding[0];

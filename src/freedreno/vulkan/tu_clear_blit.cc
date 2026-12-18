@@ -1216,6 +1216,8 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
          .gfx_shared_const = true,
          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
+   if (CHIP >= A8XX)
+      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
 
    with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
@@ -3421,6 +3423,32 @@ image_is_r8g8(struct tu_image *image)
       vk_format_get_nr_components(image->vk.format) == 2;
 }
 
+/* A whole-image depth copy between images of one LRZ layout: the destination
+ * may take the source's LRZ (tu_CmdCopyImage2). TU_X_LRZ_CARRY=0 disables it.
+ */
+static bool
+tu_copy_carries_lrz(const struct tu_image *src, const struct tu_image *dst,
+                    const VkCopyImageInfo2 *info)
+{
+   static int on = -1;
+   if (on < 0) { const char *e = getenv("TU_X_LRZ_CARRY"); on = !(e && *e == '0'); }
+   if (!on || !src->lrz_layout.lrz_total_size ||
+       src->lrz_layout.lrz_total_size != dst->lrz_layout.lrz_total_size ||
+       src->lrz_layout.lrz_pitch != dst->lrz_layout.lrz_pitch ||
+       src->lrz_layout.lrz_height != dst->lrz_layout.lrz_height ||
+       src->vk.format != dst->vk.format || src->vk.samples != dst->vk.samples ||
+       src->vk.extent.width != dst->vk.extent.width ||
+       src->vk.extent.height != dst->vk.extent.height ||
+       src->vk.array_layers != 1 || dst->vk.array_layers != 1 ||
+       info->regionCount != 1)
+      return false;
+   const VkImageCopy2 *r = &info->pRegions[0];
+   return (r->dstSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          r->srcSubresource.mipLevel == 0 && r->dstSubresource.mipLevel == 0 &&
+          !r->srcOffset.x && !r->srcOffset.y && !r->dstOffset.x && !r->dstOffset.y &&
+          r->extent.width == dst->vk.extent.width && r->extent.height == dst->vk.extent.height;
+}
+
 template <chip CHIP>
 static void
 tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
@@ -3677,7 +3705,27 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
    }
 
    if (dst_image->lrz_layout.lrz_total_size) {
-      tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
+      if (tu_copy_carries_lrz(src_image, dst_image, pCopyImageInfo)) {
+         /* The destination's depth is now the source's, so the source's LRZ
+          * (its buffer, fast-clear state and direction tracking, one block of
+          * the same layout) describes it: carried over instead of LRZ being
+          * disabled. Switch 2 games copy a depth buffer into the one the frame
+          * then renders with (Ocarina of Time: every frame, 1536x864 z32), which
+          * left LRZ disabled for the whole frame.
+          */
+         struct tu_cs *cs = &cmd->cs;
+         tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
+         tu_cs_emit_wfi(cs);
+         tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+         tu_cs_emit(cs, dst_image->lrz_layout.lrz_total_size / 4);
+         tu_cs_emit_qw(cs, src_image->iova + src_image->lrz_layout.lrz_offset);
+         tu_cs_emit_qw(cs, dst_image->iova + dst_image->lrz_layout.lrz_offset);
+         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+         tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_INVALIDATE);
+         tu_cs_emit_wfi(cs);
+      } else {
+         tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
+      }
    }
 
    trace_end_copy_image(&cmd->trace, &cmd->cs);
@@ -3930,6 +3978,37 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
 
+   /* Inside a render pass (nx2android, with in-pass dispatches): CP_MEMCPY from
+    * the draw CS when every region is dword aligned. The pass is rendered in
+    * sysmem.
+    */
+   if (cmd->state.pass) {
+      bool aligned = true;
+      for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+         const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
+         if ((region->size | vk_buffer_address(&src_buffer->vk, region->srcOffset) |
+              vk_buffer_address(&dst_buffer->vk, region->dstOffset)) & 3)
+            aligned = false;
+      }
+      if (aligned) {
+         struct tu_cs *cs = &cmd->draw_cs;
+         cmd->state.rp.has_mesh = true;
+         tu_cs_emit_wfi(cs);
+         tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+         for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+            const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
+            tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+            tu_cs_emit(cs, region->size / 4);
+            tu_cs_emit_qw(cs, vk_buffer_address(&src_buffer->vk, region->srcOffset));
+            tu_cs_emit_qw(cs, vk_buffer_address(&dst_buffer->vk, region->dstOffset));
+         }
+         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+         tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+         tu_cs_emit_wfi(cs);
+         return;
+      }
+   }
+
    trace_start_copy_buffer(&cmd->trace, &cmd->cs, cmd);
 
    /* Choose the largest common block size for all copy regions
@@ -3979,6 +4058,22 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+
+   /* Inside a render pass (nx2android, with in-pass dispatches): the words are
+    * written by the CP from the draw CS, in order with the pass's draws and
+    * dispatches. The pass is rendered in sysmem.
+    */
+   if (cmd->state.pass && !(dataSize & 3) && dataSize <= 4096) {
+      struct tu_cs *cs = &cmd->draw_cs;
+      cmd->state.rp.has_mesh = true;
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + dataSize / 4);
+      tu_cs_emit_qw(cs, vk_buffer_address(&buffer->vk, dstOffset));
+      tu_cs_emit_array(cs, (const uint32_t *) pData, dataSize / 4);
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+      tu_cs_emit_wfi(cs);
+      return;
+   }
 
    struct tu_cs_memory tmp;
    VkResult result = tu_cs_alloc(&cmd->sub_cs, DIV_ROUND_UP(dataSize, 64), 64 / 4, &tmp);
@@ -4730,12 +4825,19 @@ tu_clear_sysmem_attachments(struct tu_cmd_buffer *cmd,
     * input attachment states, because a secondary command buffer
     * won't be able to restore them
     */
-   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (TU_DRAW_STATE_COUNT - 2));
+   const bool x_ubo = tu_x_ubo_state() &&
+      cmd->device->physical_device->info->props.max_draw_states > TU_DRAW_STATE_X_UBO;
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (TU_DRAW_STATE_COUNT - 2 + x_ubo));
    for (uint32_t i = 0; i < TU_DRAW_STATE_COUNT; i++) {
       if (i == TU_DRAW_STATE_INPUT_ATTACHMENTS_GMEM ||
           i == TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM)
          continue;
       tu_cs_emit(cs, CP_SET_DRAW_STATE__0_GROUP_ID(i) |
+                     CP_SET_DRAW_STATE__0_DISABLE);
+      tu_cs_emit_qw(cs, 0);
+   }
+   if (x_ubo) {
+      tu_cs_emit(cs, CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_X_UBO) |
                      CP_SET_DRAW_STATE__0_DISABLE);
       tu_cs_emit_qw(cs, 0);
    }

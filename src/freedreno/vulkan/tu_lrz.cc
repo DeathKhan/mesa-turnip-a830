@@ -279,6 +279,28 @@ tu_lrz_init_state(struct tu_cmd_buffer *cmd,
       return;
    }
 
+   /* nx2android TU_X_LRZ_AREA (on unless =0): a depth clear over a render area smaller than the image clears the whole LRZ
+    * image, so upstream disables LRZ for every later pass until the next full clear (the loop below). A game that renders at
+    * a dynamic resolution into fixed-size targets clears and draws the same sub-area every frame: Super Mario Odyssey's
+    * 1440x810 scene in 1600x900 targets (one clear-only pass, then its 920 G-buffer draws in passes that load that depth) ran
+    * without LRZ. The cleared area is kept on the image instead (tu_image x_lrz_clear_area) and a pass that loads the depth
+    * reuses LRZ when its own render area lies inside it; outside it LRZ and depth disagree, so such a pass invalidates LRZ as
+    * before.
+    */
+   static int x_area = -1;
+   if (x_area < 0) { const char *e = getenv("TU_X_LRZ_AREA"); x_area = !(e && *e == '0'); }
+   struct tu_image *x_img = view->image;
+   if (x_area && !clears_depth && x_img->x_lrz_clear_area.extent.width && !cmd->state.per_layer_render_area) {
+      const VkRect2D *ra = &cmd->state.render_areas[0], *ca = &x_img->x_lrz_clear_area;
+      if (ra->offset.x < ca->offset.x || ra->offset.y < ca->offset.y ||
+          ra->offset.x + ra->extent.width > ca->offset.x + ca->extent.width ||
+          ra->offset.y + ra->extent.height > ca->offset.y + ca->extent.height) {
+         x_img->x_lrz_clear_area.extent.width = 0;
+         tu_lrz_invalidate(cmd, "render area outside the area of the last (partial) depth clear");
+         return;
+      }
+   }
+
    cmd->state.lrz.valid = true;
    cmd->state.lrz.valid_at_start = true;
    /* We have to assume previous draws may have set color_written_with_z_test */
@@ -294,8 +316,24 @@ tu_lrz_init_state(struct tu_cmd_buffer *cmd,
    cmd->state.lrz.gpu_dir_tracking = has_gpu_tracking;
    cmd->state.lrz.reuse_previous_state = !clears_depth;
 
+   /* TU_X_LRZ_RESTART=1 (nx2android, Switch 2 games): a pass that loads its
+    * depth starts LRZ empty instead of reusing the previous state, which a
+    * transfer into the depth image (a game's depth copy at the start of each
+    * frame) leaves disabled for every later pass. LRZ filled by the pass's own
+    * draws only culls fragments behind what the pass itself drew, so it is
+    * conservative whatever the loaded depth holds; the depth test still runs.
+    */
+   static int restart = -1;
+   if (restart < 0) { const char *e = getenv("TU_X_LRZ_RESTART"); restart = e && *e == '1'; }
+   cmd->state.lrz.restart = false;
+   if (restart && !clears_depth && att->load && has_gpu_tracking && !cmd->state.resuming) {
+      cmd->state.lrz.reuse_previous_state = false;
+      cmd->state.lrz.restart = true;
+   }
+
    if (clears_depth) {
       const uint32_t render_area_count = cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+      x_img->x_lrz_clear_area.extent.width = 0;   /* (set below for a partial clear) */
 
       for (uint32_t i = 0; i < render_area_count; i++) {
          const VkRect2D *render_area = &cmd->state.render_areas[i];
@@ -307,6 +345,10 @@ tu_lrz_init_state(struct tu_cmd_buffer *cmd,
          if (render_area->offset.x != 0 || render_area->offset.y != 0 ||
              render_area->extent.width != view->vk.extent.width ||
              render_area->extent.height != view->vk.extent.height) {
+            if (x_area && render_area_count == 1 && render_area->extent.width && render_area->extent.height) {
+               x_img->x_lrz_clear_area = *render_area;   /* later passes reuse LRZ inside this area (TU_X_LRZ_AREA above) */
+               break;
+            }
             cmd->state.rp.lrz_disable_for_next_rp = true;
             break;
          }
@@ -669,6 +711,21 @@ tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       return;
    }
 
+   if (lrz->restart) {
+      /* Empty LRZ is "far" in the direction the pass's draws test in; with no
+       * single direction it stays disabled.
+       */
+      if (lrz->prev_direction != TU_LRZ_LESS && lrz->prev_direction != TU_LRZ_GREATER) {
+         if (lrz->gpu_dir_tracking) {
+            tu6_disable_lrz_via_depth_view<CHIP>(cmd, cs);
+            tu6_write_lrz_reg(cmd, cs, A6XX_GRAS_LRZ_VIEW_INFO(.dword = 0));
+         }
+         return;
+      }
+      lrz->depth_clear_value.depthStencil.depth =
+         lrz->prev_direction == TU_LRZ_LESS ? 1.0f : 0.0f;
+   }
+
    if (lrz->gpu_dir_tracking) {
       tu6_write_lrz_reg(cmd, cs,
          A6XX_GRAS_LRZ_VIEW_INFO(.dword = lrz->image_view->view.GRAS_LRZ_VIEW_INFO));
@@ -929,6 +986,12 @@ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    } else {
       tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
    }
+
+   /* (community patch, Mesa !46456, closed upstream) TU_X_LRZ_CNTL_RESET=0 leaves it out */
+   static int x_reset = -1;
+   if (x_reset < 0) x_reset = tu_x_env_int("TU_X_LRZ_CNTL_RESET", 1);
+   if (CHIP >= A8XX && x_reset)
+      tu6_write_lrz_cntl<CHIP>(cmd, cs, {});
 }
 TU_GENX(tu_lrz_tiling_end);
 
@@ -936,7 +999,7 @@ template <chip CHIP>
 void
 tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
+   if (cmd->device->physical_device->info->props.has_lrz_feedback && tu_x_syslrz()) {
       tu_lrz_tiling_begin<CHIP>(cmd, cs);
       return;
    }
@@ -971,7 +1034,7 @@ template <chip CHIP>
 void
 tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
+   if (cmd->device->physical_device->info->props.has_lrz_feedback && tu_x_syslrz()) {
       tu_lrz_tiling_end<CHIP>(cmd, cs);
       return;
    }
@@ -1329,6 +1392,7 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
    gras_lrz_cntl.lrz_write =
       z_write_enable &&
       !(fs->fs.lrz.status & TU_LRZ_FORCE_DISABLE_WRITE) &&
+      !(fs->variant->no_earlyz && (fs->variant->has_kill || fs->variant->writes_smask)) &&
       !cmd->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable;
    gras_lrz_cntl.z_write_enable = z_write_enable;
    gras_lrz_cntl.z_bounds_enable = z_bounds_enable;
@@ -1350,6 +1414,9 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
     * the depth direction stayed the same we can continue with LRZ testing later.
     */
    bool disable_lrz_due_to_fs = fs->fs.lrz.status & TU_LRZ_FORCE_DISABLE_LRZ;
+   if (disable_lrz_due_to_fs && tu_x_stores_earlyz() && fs->variant->no_earlyz &&
+       !fs->fs.has_fdm)
+      disable_lrz_due_to_fs = false;
 
    /* Specifying depth write direction in shader may help us. E.g.
     * If depth test is GREATER and FS specifies FRAG_DEPTH_LAYOUT_LESS

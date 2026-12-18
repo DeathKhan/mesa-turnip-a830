@@ -4,6 +4,23 @@
 		vk_icdGetPhysicalDeviceProcAddr;
 		vk_icdNegotiateLoaderICDInterfaceVersion;
 
+		# nx2android: Turnip private entry points (see vulkan-android.sym)
+		tu_x_cmd_dwords;
+		tu_x_dyn_ubos;
+		tu_x_bind_offsets;
+		tu_x_draw;
+		tu_x_fwmesh_draw;
+		tu_x_enc_draw;
+		tu_x_run;
+		tu_x_words;
+		tu_x_chunk_supported;
+		tu_x_chunk_begin;
+		tu_x_chunk_end;
+		tu_x_chunk_execute;
+		tu_x_chunk_bytes;
+		tu_x_chunk_destroy;
+		tu_x_ubo_state;
+
 	local:
 		# When static linking LLVM, all its symbols are public API.
 		# That may cause symbol collision, so explicitly demote everything.

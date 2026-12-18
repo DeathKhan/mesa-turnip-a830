@@ -36,6 +36,7 @@ ir3_create(struct ir3_compiler *compiler, struct ir3_shader_variant *v)
 
    shader->compiler = compiler;
    shader->type = v->type;
+   shader->x_unmerged = !v->mergedregs;
    shader->lin_ctx = linear_context(shader);
 
    list_inithead(&shader->block_list);

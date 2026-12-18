@@ -5,6 +5,7 @@
 
 #include "util/rb_tree.h"
 #include "ir3_ra.h"
+#include "util/u_dynarray.h"
 #include "ir3_shader.h"
 
 /*
@@ -66,9 +67,62 @@ struct ra_spill_interval {
    bool can_rematerialize;
 };
 
+/* (nx2android) name -> distance, open addressing; a name not in the map is
+ * UINT_MAX, what the dense arrays held for it. Values only ever go down from
+ * UINT_MAX to finite (the fixed point below only lowers them), so nothing is
+ * ever removed.
+ */
+struct x_dist_map {
+   uint32_t mask, count;
+   uint32_t *slots;   /* pairs: name + 1 (0 = empty), distance */
+};
+
+static inline unsigned
+x_dist_get(const struct x_dist_map *m, unsigned name)
+{
+   if (!m->slots)
+      return UINT_MAX;
+   uint32_t key = name + 1, h = (key * 0x9e3779b1u) & m->mask;
+   while (m->slots[2 * h]) {
+      if (m->slots[2 * h] == key)
+         return m->slots[2 * h + 1];
+      h = (h + 1) & m->mask;
+   }
+   return UINT_MAX;
+}
+
+static void
+x_dist_set(void *mem_ctx, struct x_dist_map *m, unsigned name, unsigned v)
+{
+   if (!m->slots || 2 * (m->count + 1) > m->mask + 1) {
+      uint32_t ncap = m->slots ? 2 * (m->mask + 1) : 64;
+      uint32_t *ns = rzalloc_array(mem_ctx, uint32_t, 2 * ncap);
+      for (uint32_t i = 0; m->slots && i <= m->mask; i++) {
+         if (!m->slots[2 * i])
+            continue;
+         uint32_t h = (m->slots[2 * i] * 0x9e3779b1u) & (ncap - 1);
+         while (ns[2 * h])
+            h = (h + 1) & (ncap - 1);
+         ns[2 * h] = m->slots[2 * i];
+         ns[2 * h + 1] = m->slots[2 * i + 1];
+      }
+      ralloc_free(m->slots);
+      m->slots = ns;
+      m->mask = ncap - 1;
+   }
+   uint32_t key = name + 1, h = (key * 0x9e3779b1u) & m->mask;
+   while (m->slots[2 * h] && m->slots[2 * h] != key)
+      h = (h + 1) & m->mask;
+   if (!m->slots[2 * h]) {
+      m->slots[2 * h] = key;
+      m->count++;
+   }
+   m->slots[2 * h + 1] = v;
+}
+
 struct ra_spill_block_state {
-   unsigned *next_use_end;
-   unsigned *next_use_start;
+   struct x_dist_map next_use_end;
+   struct x_dist_map next_use_start;
 
    unsigned cycles;
 
@@ -197,13 +251,29 @@ instr_cycles(struct ir3_instruction *instr)
    return 1 + instr->repeat;
 }
 
+/* (nx2android) Same values as the dense form, which copied and scanned two
+ * arrays of every definition for every block (Ocarina of Time's largest kernel:
+ * 10,068 blocks x 347,029 definitions). tmp_next_use is all UINT_MAX between
+ * calls; the names touched are those finite at the block's end plus the
+ * block's own sources and destinations; any other name's start distance stays
+ * UINT_MAX, as the dense copy would have left it, since end distances only
+ * fall and the block's own instructions are fixed.
+ */
 static bool
 compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
-                            unsigned *tmp_next_use)
+                            unsigned *tmp_next_use, struct util_dynarray *touched)
 {
    struct ra_spill_block_state *state = &ctx->blocks[block->index];
-   memcpy(tmp_next_use, state->next_use_end,
-          ctx->live->definitions_count * sizeof(*tmp_next_use));
+   util_dynarray_clear(touched);
+   if (state->next_use_end.slots) {
+      for (uint32_t i = 0; i <= state->next_use_end.mask; i++) {
+         uint32_t key = state->next_use_end.slots[2 * i];
+         if (!key)
+            continue;
+         tmp_next_use[key - 1] = state->next_use_end.slots[2 * i + 1];
+         util_dynarray_append(touched, key - 1);
+      }
+   }
 
    unsigned cycle = state->cycles;
    foreach_instr_rev (instr, &block->instr_list) {
@@ -226,20 +296,25 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
             } else {
                tmp_next_use[src->def->name] = cycle;
             }
+            util_dynarray_append(touched, src->def->name);
          }
       } else if (instr->opc != OPC_META_PHI) {
          ra_foreach_src (src, instr) {
             tmp_next_use[src->def->name] = cycle;
+            util_dynarray_append(touched, src->def->name);
          }
       }
 
       ra_foreach_dst (dst, instr) {
          tmp_next_use[dst->name] = UINT_MAX;
+         util_dynarray_append(touched, dst->name);
       }
    }
 
-   memcpy(state->next_use_start, tmp_next_use,
-          ctx->live->definitions_count * sizeof(*tmp_next_use));
+   util_dynarray_foreach (touched, unsigned, n) {
+      if (tmp_next_use[*n] < UINT_MAX)
+         x_dist_set(ctx, &state->next_use_start, *n, tmp_next_use[*n]);
+   }
 
    bool progress = false;
    for (unsigned i = 0; i < block->predecessors_count; i++) {
@@ -254,12 +329,11 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
       bool loop_exit = pred->loop_depth < block->loop_depth;
       unsigned block_distance = pred_state->cycles + (loop_exit ? 100000 : 0);
 
-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
-         if (state->next_use_start[j] < UINT_MAX &&
-             state->next_use_start[j] + block_distance <
-             pred_state->next_use_end[j]) {
-            pred_state->next_use_end[j] = state->next_use_start[j] +
-               block_distance;
+      util_dynarray_foreach (touched, unsigned, n) {
+         unsigned start_j = tmp_next_use[*n];
+         if (start_j < UINT_MAX &&
+             start_j + block_distance < x_dist_get(&pred_state->next_use_end, *n)) {
+            x_dist_set(ctx, &pred_state->next_use_end, *n, start_j + block_distance);
             progress = true;
          }
       }
@@ -272,13 +346,16 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
          unsigned src = phi->srcs[i]->def->name;
          if (phi->dsts[0]->next_use < UINT_MAX &&
              phi->dsts[0]->next_use + block_distance <
-             pred_state->next_use_end[src]) {
-            pred_state->next_use_end[src] = phi->dsts[0]->next_use +
-               block_distance;
+             x_dist_get(&pred_state->next_use_end, src)) {
+            x_dist_set(ctx, &pred_state->next_use_end, src,
+                       phi->dsts[0]->next_use + block_distance);
             progress = true;
          }
       }
    }
+
+   util_dynarray_foreach (touched, unsigned, n)
+      tmp_next_use[*n] = UINT_MAX;
 
    return progress;
 }
@@ -286,18 +363,6 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
 static void
 compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
 {
-   for (unsigned i = 0; i < ctx->live->block_count; i++) {
-      ctx->blocks[i].next_use_start =
-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
-      ctx->blocks[i].next_use_end =
-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
-
-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
-         ctx->blocks[i].next_use_start[j] = UINT_MAX;
-         ctx->blocks[i].next_use_end[j] = UINT_MAX;
-      }
-   }
-
    foreach_block (block, &ir->block_list) {
       struct ra_spill_block_state *state = &ctx->blocks[block->index];
       state->cycles = 0;
@@ -311,12 +376,16 @@ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
 
    unsigned *tmp_next_use =
       ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+   for (unsigned j = 0; j < ctx->live->definitions_count; j++)
+      tmp_next_use[j] = UINT_MAX;
+   struct util_dynarray touched;
+   util_dynarray_init(&touched, ctx);
 
    bool progress = true;
    while (progress) {
       progress = false;
       foreach_block_rev (block, &ir->block_list) {
-         progress |= compute_block_next_distance(ctx, block, tmp_next_use);
+         progress |= compute_block_next_distance(ctx, block, tmp_next_use, &touched);
       }
    }
 }
@@ -1346,7 +1415,7 @@ handle_live_in(struct ra_spill_ctx *ctx, struct ir3_block *block,
    ra_spill_interval_init(interval, def);
    if (ctx->spilling) {
       interval->next_use_distance =
-         ctx->blocks[block->index].next_use_start[def->name];
+         x_dist_get(&ctx->blocks[block->index].next_use_start, def->name);
    }
 
    ra_spill_ctx_insert(ctx, interval);

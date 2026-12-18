@@ -40,6 +40,13 @@ struct tu_image
 
    struct fdl_lrz_layout lrz_layout;
 
+   /* nx2android TU_X_LRZ_AREA (tu_lrz.cc tu_lrz_init_state): the render area of the last depth clear of this image that was
+    * smaller than the image (extent.width 0: none, the whole image was cleared). The LRZ image was cleared whole then, so it
+    * holds the cleared depth inside that area and is meaningless outside it: a later pass reuses it only inside the area.
+    * Written when a pass is recorded, so it assumes passes are recorded in the order they run (nx2android's replay does).
+    */
+   VkRect2D x_lrz_clear_area;
+
    /* Maximum width/height of tiles for use with this image, or ~0 if no constraints. */
    uint32_t max_tile_w_constraint_fdm;
    uint32_t max_tile_h_constraint_fdm;

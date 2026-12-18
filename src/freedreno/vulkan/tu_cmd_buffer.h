@@ -47,6 +47,10 @@ enum tu_draw_state_group_id
    TU_DRAW_STATE_DYNAMIC,
    TU_DRAW_STATE_COUNT = TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_COUNT,
 
+   /* A8xx has 64 groups. This must run after PROGRAM_CONFIG and VS_PARAMS,
+    * which invalidate non-bindless UBO state when a draw actually executes. */
+   TU_DRAW_STATE_X_UBO = TU_DRAW_STATE_COUNT,
+
    /* autotune preemption delay tracking draw state */
    TU_DRAW_STATE_AT_WRITE_RP_HASH = TU_DRAW_STATE_COUNT + 1,
 };
@@ -55,10 +59,52 @@ struct tu_descriptor_state
 {
    struct tu_descriptor_set *sets[MAX_SETS];
    struct tu_descriptor_set push_set;
-   uint32_t dynamic_descriptors[MAX_DYNAMIC_BUFFERS_SIZE];
+   uint32_t dynamic_descriptors[MAX2(MAX_DYNAMIC_BUFFERS_SIZE, MAX_SETS * TU_X_DYN_SLOT_BYTES / 4)];
    uint64_t set_iova[MAX_SETS];
    uint32_t max_sets_bound;
    uint32_t max_dynamic_offset_size;
+   /* nx2android (fixed dynamic slots, graphics): dynamic_descriptors changed
+    * since they were last uploaded; the next draw uploads them once
+    * (tu_x_upload_dyn), however many binds and tu_x_dyn_ubos calls came
+    * before it.
+    */
+   bool x_dyn_dirty;
+   /* TU_X_UBO_STATE: the by-address uniform buffers by set and binding, as
+    * the state takes them (base | size in vec4s << 32), and whether one moved
+    * since the last draw wrote them
+    */
+   uint64_t x_ubo[MAX_SETS][TU_X_UBO_BINDINGS];
+   bool x_ubo_dirty;
+   /* the stages' state was invalidated (SP_UPDATE_CNTL: an indirect draw's
+    * empty vertex parameters, the firmware mesh draw) since the entries were
+    * last written whole: packets written ahead, which write only the
+    * entries that moved, may not follow until a draw wrote them all again
+    */
+   bool x_ubo_lost;
+   /* A complete snapshot for native deltas. Kept apart from Vulkan's shadow:
+    * returning to Vulkan restores the bindings it last supplied. */
+   bool x_native_valid;
+   uint32_t x_native_ubo_mask[3];
+   uint64_t x_native_ubo[3][TU_X_UBO_SLOTS];
+   struct {
+      uint64_t base;
+      uint32_t size;
+   } x_native_vb[MAX_VBS];
+   uint32_t x_native_max_vbs;
+   uint32_t x_native_vertex_offset, x_native_first_instance;
+   /* TU_X_DRAWID_DESC: the block the dynamic descriptors of the current
+    * draws are uploaded into (x_blk_cap areas of TU_X_DYN_AREA_DESCS
+    * descriptors, x_blk_n used), the area of the draw being recorded, and
+    * whether that draw is a plain one that names its area itself
+    */
+   uint32_t *x_blk_map;
+   uint32_t x_blk_n, x_blk_cap, x_area;
+   bool x_plain;
+   /* what each 16-word descriptor of dynamic_descriptors holds, for the
+    * upload: 0 nothing, 1 a uniform buffer (its first two words are all the
+    * GPU reads), 2 anything else (whole)
+    */
+   uint8_t x_dyn_kind[MAX_SETS * TU_X_DYN_SLOT_BYTES / (4 * FDL6_TEX_CONST_DWORDS)];
 };
 
 enum tu_cmd_dirty_bits
@@ -320,6 +366,7 @@ struct tu_render_pass_state
 {
    bool xfb_used;
    bool has_tess;
+   bool has_mesh;
    bool has_prim_generated_query_in_rp;
    bool has_vtx_stats_query_in_rp;
    bool has_zpass_done_sample_count_write_in_rp;
@@ -494,7 +541,7 @@ struct tu_cmd_state
 {
    uint32_t dirty;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    struct tu_program_state program;
 
@@ -549,6 +596,7 @@ struct tu_cmd_state
 
    struct tu_draw_state vs_params;
    struct tu_draw_state fs_params;
+   struct tu_draw_state x_ubo_state;
 
    /* Index buffer */
    uint64_t index_va;
@@ -616,6 +664,12 @@ struct tu_cmd_state
    bool fdm_custom_resolve_subsampled;
 
    bool tessfactor_addr_set;
+
+   /* Mesh draws run their own compute shaders, so the bound compute pipeline
+    * state has to be emitted again before the next dispatch.
+    */
+   bool compute_program_stale;
+
    bool predication_active;
    bool msaa_disable;
    tu_lrz_blend_status lrz_blend_status;
@@ -649,6 +703,9 @@ struct tu_cmd_state
    bool xfb_query_running_before_rp;
 
    bool occlusion_query_may_be_running;
+   /* Primitive counters do not cover fragment-only pipeline statistics or
+    * performance queries. Native chunks exclude all non-occlusion scopes. */
+   uint32_t non_occlusion_queries_running;
 
    bool trace_draws_enabled;
    enum tu_pipeline_type trace_draws_pipeline_type;
@@ -928,6 +985,29 @@ void tu6_emit_blit_scissor(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                            unsigned view, bool align);
 
 void tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+
+/* Query commands are execution-boundary operations, never reusable packets. */
+void tu_x_chunk_query_boundary(struct tu_cmd_buffer *cmd);
+
+/* A8XX dropped the bindless bits from SP_UPDATE_CNTL, the bindless descriptor
+ * caches are invalidated through dedicated registers instead.
+ */
+template <chip CHIP>
+static inline void
+tu_emit_bindless_invalidate(struct tu_cs *cs, bool gfx, bool compute)
+{
+   if (CHIP >= A8XX) {
+      if (gfx)
+         tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 1));
+      if (compute)
+         tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1));
+   } else {
+      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+         .cs_bindless = compute ? CHIP == A6XX ? 0x1f : 0xff : 0,
+         .gfx_bindless = gfx ? CHIP == A6XX ? 0x1f : 0xff : 0,
+      ));
+   }
+}
 
 void tu6_apply_depth_bounds_workaround(struct tu_device *device,
                                        uint32_t *rb_depth_cntl);

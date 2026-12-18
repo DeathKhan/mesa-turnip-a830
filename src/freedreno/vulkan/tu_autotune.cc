@@ -100,7 +100,13 @@ enum class tu_autotune::algorithm : uint8_t {
    PREFER_SYSMEM = 3, /* Always use SYSMEM unless we have strong evidence that GMEM is better. */
    PREFER_GMEM = 4,   /* Always use GMEM unless we have strong evidence that SYSMEM is better. */
 
-   DEFAULT = BANDWIDTH, /* Default algorithm, used if no other is specified. */
+   /* nx2android: PROFILED by default (upstream: BANDWIDTH; TU_AUTOTUNE_ALGO=bandwidth brings it back). The bandwidth estimate
+    * cannot see hidden geometry or what a tile load and store really cost, so it picked sysmem for passes GMEM renders ten
+    * times faster and the reverse; timing both modes per pass settles on the faster one and locks it. Odin 3, 2026-11-25:
+    * lrztest clear pass + two load passes of 81 draws 11.5 -> 1.3 ms a pass; Super Mario Odyssey (Cascade, 443 MHz) GPU p50
+    * 11.07 -> 10.6 ms; Tears of the Kingdom title 5.4-5.6 -> 5.1-5.4 ms, frame time p95 and max unchanged.
+    */
+   DEFAULT = PROFILED, /* Default algorithm, used if no other is specified. */
 };
 
 /* Modifier flags, these modify the behavior of the autotuner in a user-defined way. */
@@ -1065,6 +1071,20 @@ struct tu_autotune::rp_history {
          gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
 
          bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+
+         /* nx2android TU_X_AT_LRZ_DRAWS (128 unless set; 0: off): a pass with many draws and usable LRZ renders in GMEM.
+          * The estimate above counts only the samples that pass, so a pass that loads its attachments always looks cheaper
+          * in sysmem. But in direct rendering LRZ culls nothing on the A830 (lrztest, 2026-11-25: 160 hidden full-screen
+          * triangles cost 11.6 ms in sysmem with or without LRZ, 1.1 ms in GMEM with it, 3.4 ms without), so hidden geometry
+          * is paid for in full there, while the binning pass drops it. Qualcomm's driver switches to binning between 81 and
+          * 161 draws a pass in the same test.
+          */
+         static int x_lrz_draws = -1;
+         if (x_lrz_draws < 0) { const char *e = getenv("TU_X_AT_LRZ_DRAWS"); x_lrz_draws = e ? atoi(e) : 128; }
+         if (select_sysmem && x_lrz_draws > 0 && cmd_state->lrz.valid && cmd_state->lrz.image_view &&
+             rp_state->drawcall_count >= (uint32_t) x_lrz_draws)
+            select_sysmem = false;
+
          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
 
          UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
@@ -1859,7 +1879,10 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
     *
     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
     */
+   bool high_bw_small_rp = rp_state->drawcall_count > 0 &&
+                           rp_state->drawcall_bandwidth_per_sample_sum >= 24 * rp_state->drawcall_count;
    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
+                          !high_bw_small_rp &&
                           (!latency_info || !latency_info->seen_latency_spike);
 
    if (!enabled)

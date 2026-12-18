@@ -49,6 +49,19 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
    _mesa_blake3_update(&ctx, id_sha1, build_id_len);
    _mesa_blake3_update(&ctx, &compiler->options.uche_trap_base,
                      sizeof(compiler->options.uche_trap_base));
+   const uint32_t mul_offset = ir3_x_mul_offset_enabled();
+   _mesa_blake3_update(&ctx, &mul_offset, sizeof(mul_offset));
+   const uint32_t lowbit_add = ir3_x_lowbit_add_mode();
+   _mesa_blake3_update(&ctx, &lowbit_add, sizeof(lowbit_add));
+   const uint32_t cas_licm = ir3_x_cas_licm_enabled();
+   _mesa_blake3_update(&ctx, &cas_licm, sizeof(cas_licm));
+   /* The same IR3 experiment may also be used outside Turnip. Keep its
+    * revisioned option identity in this cache's namespace as well.
+    */
+   if (ir3_x_material_vectorize_enabled()) {
+      const uint32_t material_vectorize = ir3_x_options_hash_key();
+      _mesa_blake3_update(&ctx, &material_vectorize, sizeof(material_vectorize));
+   }
    _mesa_blake3_final(&ctx, blake3);
 
    char timestamp[BLAKE3_HEX_LEN];
