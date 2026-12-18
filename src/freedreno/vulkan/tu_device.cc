@@ -239,7 +239,10 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                    ((getenv("IR3_X_WAVE_OPT") ? (atoi(getenv("IR3_X_WAVE_OPT")) & 3) : 0) << 28);   /* (0x400: the mesh path's shaders left out) */
       _mesa_blake3_update(&ctx, &x, sizeof(x));
       unsigned x2 = ((getenv("IR3_X_UBO_CONST_KEEP") ? (atoi(getenv("IR3_X_UBO_CONST_KEEP")) & 3) : 0) << 0) |
-                    ((getenv("IR3_X_EARLY_PREAMBLE_FS") ? (atoi(getenv("IR3_X_EARLY_PREAMBLE_FS")) & 7) : 0) << 2);
+                    ((getenv("IR3_X_EARLY_PREAMBLE_FS") ? (atoi(getenv("IR3_X_EARLY_PREAMBLE_FS")) & 7) : 0) << 2) |
+                    ((getenv("IR3_X_PRIVATE_LDS") ? (atoi(getenv("IR3_X_PRIVATE_LDS")) & 3) : 0) << 5) |
+                    ((getenv("IR3_X_SQRT_FROM_RSQ") ? (atoi(getenv("IR3_X_SQRT_FROM_RSQ")) & 3) : 0) << 7) |
+                    ((getenv("IR3_X_BYTE_REPACK") ? (atoi(getenv("IR3_X_BYTE_REPACK")) & 1) : 0) << 9);
       if (x2)
          _mesa_blake3_update(&ctx, &x2, sizeof(x2));
    }
