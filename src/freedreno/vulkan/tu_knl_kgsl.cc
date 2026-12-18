@@ -50,15 +50,27 @@ safe_ioctl(int fd, unsigned long request, void *arg)
 static int
 kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 {
+   /* Request KGSL_CONTEXT_PWR_CONSTRAINT so non-root hosts can raise GPU
+    * clocks via KGSL_PROP_PWR_CONSTRAINT on Snapdragon devices; fall back
+    * cleanly if the kernel rejects the flag.
+    */
+#ifndef KGSL_CONTEXT_PWR_CONSTRAINT
+#define KGSL_CONTEXT_PWR_CONSTRAINT 0x00010000
+#endif
+   const unsigned base_flags = KGSL_CONTEXT_SAVE_GMEM |
+                               KGSL_CONTEXT_NO_GMEM_ALLOC |
+                               KGSL_CONTEXT_PREAMBLE;
    struct kgsl_drawctxt_create req = {
-      .flags = KGSL_CONTEXT_SAVE_GMEM |
-              KGSL_CONTEXT_NO_GMEM_ALLOC |
-              KGSL_CONTEXT_PREAMBLE,
+      .flags = base_flags | KGSL_CONTEXT_PWR_CONSTRAINT,
    };
 
    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
-   if (ret)
-      return ret;
+   if (ret) {
+      req.flags = base_flags;
+      ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+      if (ret)
+         return ret;
+   }
 
    queue->msm_queue_id = req.drawctxt_id;
 
@@ -73,6 +85,41 @@ kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
    };
 
    safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
+}
+
+extern "C" PUBLIC int
+tu_x_set_pwr_constraint(VkQueue _queue, uint32_t level)
+{
+   VK_FROM_HANDLE(tu_queue, queue, _queue);
+   if (!queue || !queue->device || !queue->device->physical_device) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   int fd = queue->device->physical_device->local_fd;
+   struct kgsl_device_constraint constraint = {
+      .type = level ? KGSL_CONSTRAINT_PWRLEVEL : KGSL_CONSTRAINT_NONE,
+      .context_id = queue->msm_queue_id,
+   };
+   struct kgsl_device_constraint_pwrlevel pwr = {
+      .level = level,
+   };
+   if (level) {
+      constraint.data = &pwr;
+      constraint.size = sizeof(pwr);
+   }
+   struct kgsl_device_getproperty prop = {
+      .type = KGSL_PROP_PWR_CONSTRAINT,
+      .value = &constraint,
+      .sizebytes = sizeof(constraint),
+   };
+   int ret = safe_ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop);
+   if (ret && level >= KGSL_CONSTRAINT_PWR_PERC_MIN) {
+      /* Older KGSL kernels only accept KGSL_CONSTRAINT_PWR_MAX (1). */
+      pwr.level = KGSL_CONSTRAINT_PWR_MAX;
+      ret = safe_ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop);
+   }
+   return ret;
 }
 
 static void kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo);

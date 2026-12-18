@@ -20,6 +20,7 @@
 		tu_x_chunk_bytes;
 		tu_x_chunk_destroy;
 		tu_x_ubo_state;
+		tu_x_set_pwr_constraint;
 
 	local:
 		# When static linking LLVM, all its symbols are public API.
