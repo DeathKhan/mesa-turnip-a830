@@ -138,6 +138,37 @@ can_move_srcs(nir_instr *instr, opt_preamble_ctx *ctx)
 static bool
 can_move_intrinsic(nir_intrinsic_instr *instr, opt_preamble_ctx *ctx)
 {
+   if (ctx->options->early_preamble_only) {
+      switch (instr->intrinsic) {
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_image_samples_identical:
+      case nir_intrinsic_bindless_image_load:
+      case nir_intrinsic_image_heap_load:
+      case nir_intrinsic_load_global_bounded:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global_offset:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_load_ssbo_intel:
+      case nir_intrinsic_load_ssbo_ir3:
+      case nir_intrinsic_get_ssbo_size:
+      case nir_intrinsic_image_levels:
+      case nir_intrinsic_image_deref_levels:
+      case nir_intrinsic_bindless_image_levels:
+      case nir_intrinsic_image_heap_levels:
+      case nir_intrinsic_image_samples:
+      case nir_intrinsic_image_deref_samples:
+      case nir_intrinsic_bindless_image_samples:
+      case nir_intrinsic_image_heap_samples:
+      case nir_intrinsic_image_size:
+      case nir_intrinsic_image_deref_size:
+      case nir_intrinsic_bindless_image_size:
+      case nir_intrinsic_image_heap_size:
+      case nir_intrinsic_load_sample_pos_from_id:
+         return false;
+      default:
+         break;
+      }
+   }
    switch (instr->intrinsic) {
    /* Intrinsics which can always be moved */
    case nir_intrinsic_load_work_dim:
@@ -272,6 +303,8 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
    switch (instr->type) {
    case nir_instr_type_tex: {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (ctx->options->early_preamble_only)
+         return false;
       if (ctx->options->disallow_txs && tex->op == nir_texop_txs)
          return false;
       /* See note below about derivatives. We have special code to convert tex

@@ -90,10 +90,16 @@ grok_lower_divergent_implicit_lod(nir_shader *s)
 
    nir_divergence_analysis(s);
    bool any = false;
+   static int divlod_dedup = -1;
+   if (divlod_dedup < 0) { const char *e = getenv("IR3_X_DIVLOD_DEDUP"); divlod_dedup = e ? atoi(e) : 0; }
    nir_foreach_function_impl (impl, s) {
       bool progress = false;
       nir_metadata_require(impl, nir_metadata_dominance);
       nir_builder b = nir_builder_create(impl);
+      struct { nir_block *blk; nir_block *tex_blk; nir_def *kd[3]; unsigned kc[3]; unsigned nc; nir_def *dx; nir_def *dy; } grads[256];
+      unsigned n_grads = 0;
+      struct { nir_block *blk; nir_def *kd; unsigned kc; nir_def *dx; nir_def *dy; } sgrads[512];
+      unsigned n_sgrads = 0;
       nir_foreach_block_safe (block, impl) {
          nir_foreach_instr_safe (instr, block) {
             if (instr->type != nir_instr_type_tex)
@@ -136,21 +142,149 @@ grok_lower_divergent_implicit_lod(nir_shader *s)
                if (top->type == nir_cf_node_loop)
                   in_loop = true;
             }
-            nir_def *dc = NULL;
-            if (top != &block->cf_node && !in_loop) {
-               nir_block *tgt = nir_cf_node_as_block(nir_cf_node_prev(top));
-               b.cursor = nir_after_block(tgt);
-               struct hash_table *memo = _mesa_pointer_hash_table_create(NULL);
-               dc = grok_remat(&b, coord, tgt, memo, 0);
-               _mesa_hash_table_destroy(memo, NULL);
+            nir_def *dx = NULL, *dy = NULL;
+            nir_def *kd[3] = {0}; unsigned kc[3] = {0};
+            nir_block *tgt = (top != &block->cf_node && !in_loop)
+               ? nir_cf_node_as_block(nir_cf_node_prev(top)) : NULL;
+            if (divlod_dedup >= 2) {
+               nir_def *sdx[3] = {0}, *sdy[3] = {0};
+               for (unsigned c = 0; c < nc; c++) {
+                  nir_def *cur = coord; unsigned comp = c;
+                  for (unsigned st = 0; st < 12; st++) {
+                     nir_instr *ki = nir_def_instr(cur);
+                     if (ki->type != nir_instr_type_alu) break;
+                     nir_alu_instr *ka = nir_instr_as_alu(ki);
+                     if (ka->op == nir_op_mov) {
+                        comp = ka->src[0].swizzle[comp];
+                        cur = ka->src[0].src.ssa;
+                     } else if (nir_op_is_vec(ka->op)) {
+                        comp = ka->src[comp].swizzle[0];
+                        cur = ka->src[comp].src.ssa;
+                     } else if (ka->op == nir_op_fadd) {
+                        if (!nir_src_is_divergent(&ka->src[1].src)) {
+                           comp = ka->src[0].swizzle[comp];
+                           cur = ka->src[0].src.ssa;
+                        } else if (!nir_src_is_divergent(&ka->src[0].src)) {
+                           comp = ka->src[1].swizzle[comp];
+                           cur = ka->src[1].src.ssa;
+                        } else break;
+                     } else if (ka->op == nir_op_ffma) {
+                        if (!nir_src_is_divergent(&ka->src[0].src) && !nir_src_is_divergent(&ka->src[1].src)) {
+                           comp = ka->src[2].swizzle[comp];
+                           cur = ka->src[2].src.ssa;
+                        } else break;
+                     } else break;
+                  }
+                  kd[c] = cur; kc[c] = comp;
+
+                  for (int gi = (int)n_sgrads - 1; gi >= 0; gi--) {
+                     if (sgrads[gi].kd == cur && sgrads[gi].kc == comp &&
+                         nir_block_dominates(sgrads[gi].blk, block)) {
+                        sdx[c] = sgrads[gi].dx;
+                        sdy[c] = sgrads[gi].dy;
+                        break;
+                     }
+                  }
+                  if (!sdx[c]) {
+                     nir_def *sc = NULL;
+                     nir_block *use_blk = NULL;
+                     if (tgt) {
+                        b.cursor = nir_after_block(tgt);
+                        struct hash_table *memo = _mesa_pointer_hash_table_create(NULL);
+                        nir_def *rm = grok_remat(&b, cur, tgt, memo, 0);
+                        _mesa_hash_table_destroy(memo, NULL);
+                        if (rm) {
+                           sc = nir_channel(&b, rm, comp);
+                           use_blk = tgt;
+                        }
+                     }
+                     if (!sc) {
+                        nir_instr *ci_def = nir_def_instr(cur);
+                        use_blk = ci_def->block;
+                        b.cursor = nir_after_instr_and_phis(ci_def);
+                        sc = nir_channel(&b, cur, comp);
+                     }
+                     sdx[c] = nir_ddx(&b, sc);
+                     sdy[c] = nir_ddy(&b, sc);
+                     if (n_sgrads < ARRAY_SIZE(sgrads)) {
+                        sgrads[n_sgrads].blk = use_blk;
+                        sgrads[n_sgrads].kd = cur;
+                        sgrads[n_sgrads].kc = comp;
+                        sgrads[n_sgrads].dx = sdx[c];
+                        sgrads[n_sgrads].dy = sdy[c];
+                        n_sgrads++;
+                     }
+                  }
+               }
+               b.cursor = nir_before_instr(instr);
+               dx = nc == 1 ? sdx[0] : nir_vec(&b, sdx, nc);
+               dy = nc == 1 ? sdy[0] : nir_vec(&b, sdy, nc);
+            } else if (divlod_dedup) {
+               for (unsigned c = 0; c < nc; c++) {
+                  nir_def *cur = coord; unsigned comp = c;
+                  for (unsigned st = 0; st < 8; st++) {
+                     nir_instr *ki = nir_def_instr(cur);
+                     if (ki->type != nir_instr_type_alu) break;
+                     nir_alu_instr *ka = nir_instr_as_alu(ki);
+                     if (ka->op == nir_op_mov) { comp = ka->src[0].swizzle[comp]; cur = ka->src[0].src.ssa; }
+                     else if (nir_op_is_vec(ka->op)) { comp = ka->src[comp].swizzle[0]; cur = ka->src[comp].src.ssa; }
+                     else break;
+                  }
+                  kd[c] = cur; kc[c] = comp;
+               }
+               if (tgt) {
+                  for (int gi = (int)n_grads - 1; gi >= 0; gi--) {
+                     if (grads[gi].tex_blk == block && grads[gi].blk == tgt && grads[gi].nc == nc) {
+                        bool eq = true;
+                        for (unsigned c = 0; c < nc; c++)
+                           if (grads[gi].kd[c] != kd[c] || grads[gi].kc[c] != kc[c]) { eq = false; break; }
+                        if (eq) { dx = grads[gi].dx; dy = grads[gi].dy; break; }
+                     }
+                  }
+               }
             }
-            if (!dc) {
-               /* best effort: right where the coordinate is made */
-               b.cursor = nir_after_instr_and_phis(nir_def_instr(coord));
-               dc = coord;
+            if (!dx) {
+               nir_def *dc = NULL;
+               nir_block *use_blk = NULL;
+               if (tgt) {
+                  b.cursor = nir_after_block(tgt);
+                  struct hash_table *memo = _mesa_pointer_hash_table_create(NULL);
+                  dc = grok_remat(&b, coord, tgt, memo, 0);
+                  _mesa_hash_table_destroy(memo, NULL);
+                  if (dc) use_blk = tgt;
+               }
+               if (!dc) {
+                  use_blk = nir_def_instr(coord)->block;
+                  if (divlod_dedup) {
+                     for (int gi = (int)n_grads - 1; gi >= 0; gi--) {
+                        if (grads[gi].tex_blk == block && grads[gi].blk == use_blk && grads[gi].nc == nc) {
+                           bool eq = true;
+                           for (unsigned c = 0; c < nc; c++)
+                              if (grads[gi].kd[c] != kd[c] || grads[gi].kc[c] != kc[c]) { eq = false; break; }
+                           if (eq) { dx = grads[gi].dx; dy = grads[gi].dy; break; }
+                        }
+                     }
+                  }
+                  if (!dx) {
+                     b.cursor = nir_after_instr_and_phis(nir_def_instr(coord));
+                     dc = coord;
+                  }
+               }
+               if (!dx) {
+                  dc = nir_channels(&b, dc, nir_component_mask(nc));
+                  dx = nir_ddx(&b, dc);
+                  dy = nir_ddy(&b, dc);
+                  if (divlod_dedup && n_grads < 256) {
+                     grads[n_grads].blk = use_blk;
+                     grads[n_grads].tex_blk = block;
+                     for (unsigned c = 0; c < nc; c++) { grads[n_grads].kd[c] = kd[c]; grads[n_grads].kc[c] = kc[c]; }
+                     grads[n_grads].nc = nc;
+                     grads[n_grads].dx = dx;
+                     grads[n_grads].dy = dy;
+                     n_grads++;
+                  }
+               }
             }
-            dc = nir_channels(&b, dc, nir_component_mask(nc));
-            nir_def *dx = nir_ddx(&b, dc), *dy = nir_ddy(&b, dc);
 
             b.cursor = nir_before_instr(instr);
             int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);

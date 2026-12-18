@@ -709,6 +709,89 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
       }
    }
 
+   /* IR3_X_EARLY_PREAMBLE_FS=1/2: guarantee FS shaders keep hardware early_preamble==1
+    * (and preamble_instrs_count <= 250 in mode 2 for lean draw-overhead preambles).
+    * If shared-reg spilling or uniform CF broke early_preamble, fall back to UBO/desc-only preamble.
+    */
+   {
+      static int x_ep_fs = -1;
+      if (x_ep_fs < 0) { const char *e = getenv("IR3_X_EARLY_PREAMBLE_FS"); x_ep_fs = e ? atoi(e) : 0; }
+      if (x_ep_fs > 0 && v->type == MESA_SHADER_FRAGMENT && !v->binning && !v->x_no_ep_fs &&
+          (!v->info.early_preamble || (x_ep_fs == 2 && v->info.preamble_instrs_count > 250))) {
+         struct ir3_shader_variant *fb = alloc_variant(shader, key, NULL, mem_ctx);
+         if (fb) {
+            fb->disasm_info.write_disasm = write_disasm;
+            fb->x_no_ep_fs = true;
+            ir3_const_state_mut(fb)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+            if (compile_variant(shader, fb)) {
+               ralloc_free(v);
+               v = fb;
+            } else {
+               ralloc_free(fb);
+            }
+         }
+      }
+   }
+
+   /* IR3_X_WAVE_OPT=1/2: zero-spill monotonic wave-occupancy optimization.
+    * When register pressure alone caps max_waves below the hardware limit, try
+    * pressure-aware scheduling (m1, m5) and zero-memory-spill constant
+    * rematerialization. Keep a retry ONLY if it strictly increases max_waves
+    * with STP==0 && LDP==0 and <=20% code growth.
+    */
+   {
+      static int wave_opt = -1;
+      if (wave_opt < 0) { const char *e = getenv("IR3_X_WAVE_OPT"); wave_opt = e ? atoi(e) : 0; }
+      if (wave_opt > 0 && !v->x_spilled && v->mergedregs && !v->binning &&
+          (ir3_shader_compute(v) || v->type == MESA_SHADER_FRAGMENT)) {
+         unsigned riw = ir3_get_reg_independent_max_waves(v, v->info.double_threadsize);
+         if (v->info.max_waves < riw && v->info.max_waves <= 14) {
+            unsigned orig_instrs = v->info.instrs_count;
+            struct ir3_shader_variant *best = v;
+            static const struct { uint8_t sp; bool remat; } tries[3] = {
+               { 1, false },
+               { 2, false },
+               { 1, true  },
+            };
+            for (unsigned ti = 0; ti < 3; ti++) {
+               if (best->info.max_waves >= riw)
+                  break;
+               struct ir3_shader_variant *t = alloc_variant(shader, key, NULL, mem_ctx);
+               if (!t)
+                  break;
+               t->disasm_info.write_disasm = write_disasm;
+               t->x_sched_press = tries[ti].sp;
+               t->x_wave_remat = tries[ti].remat;
+               t->x_no_ep_fs = v->x_no_ep_fs;
+               if (ir3_shader_compute(v)) {
+                  t->cs.force_linear_dispatch = v->cs.force_linear_dispatch;
+                  t->cs.round_robin_mode = v->cs.round_robin_mode;
+                  memcpy(t->local_size, v->local_size, sizeof(t->local_size));
+                  t->local_size_variable = v->local_size_variable;
+               }
+               ir3_const_state_mut(t)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+               if (compile_variant(shader, t) &&
+                   t->info.stp_count == 0 && t->info.ldp_count == 0 &&
+                   t->info.instrs_count * 10 <= orig_instrs * 12 &&
+                   (t->info.max_waves > best->info.max_waves ||
+                    (t->info.max_waves == best->info.max_waves && best != v &&
+                     t->info.instrs_count < best->info.instrs_count))) {
+                  if (best != v)
+                     ralloc_free(best);
+                  best = t;
+               } else {
+                  ralloc_free(t);
+               }
+            }
+            if (best != v) {
+               best->x_spilled = false; /* strictly zero STP/LDP */
+               ralloc_free(v);
+               v = best;
+            }
+         }
+      }
+   }
+
    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))
       goto fail;
 

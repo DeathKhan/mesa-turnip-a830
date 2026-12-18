@@ -2890,6 +2890,31 @@ ir3_ra(struct ir3_shader_variant *v)
    d("\thalf: %u", limit_pressure.half);
    d("\tshared: %u", limit_pressure.shared);
 
+   if (v->x_wave_remat && v->mergedregs && max_pressure.full <= limit_pressure.full &&
+       (v->type == MESA_SHADER_FRAGMENT || mesa_shader_stage_is_compute(v->type))) {
+      unsigned cur_rc = DIV_ROUND_UP(max_pressure.full, 8);
+      if (cur_rc > 12) {
+         bool cur_dts = ir3_should_double_threadsize(v, cur_rc);
+         unsigned riw = ir3_get_reg_independent_max_waves(v, cur_dts);
+         unsigned cur_w = MIN2(riw, ir3_get_reg_dependent_max_waves(v->compiler, cur_rc, cur_dts));
+         unsigned best_rc = 0;
+         for (unsigned rc = cur_rc - 1; rc >= 12; rc--) {
+            bool dts = ir3_should_double_threadsize(v, rc);
+            unsigned w = MIN2(ir3_get_reg_independent_max_waves(v, dts),
+                              ir3_get_reg_dependent_max_waves(v->compiler, rc, dts));
+            if (w > cur_w) {
+               best_rc = rc;
+               break;
+            }
+         }
+         if (best_rc > 0) {
+            unsigned target_full = best_rc * 8;
+            if (max_pressure.full > target_full && max_pressure.full - target_full <= 32)
+               limit_pressure.full = target_full;
+         }
+      }
+   }
+
    bool spilled = false;
    if (max_pressure.full > limit_pressure.full ||
        max_pressure.half > limit_pressure.half) {

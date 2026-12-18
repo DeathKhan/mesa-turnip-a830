@@ -646,6 +646,7 @@ struct ir3 {
    /* nx2android IR3_X_HALFSPILL (ir3_ra.c, ir3_lower_spill.c): spills kept in half registers x_hs_base..x_hs_cap-1 (half components), reloads
     * widened through full component x_hs_tmp */
    bool x_hs;
+   uint8_t x_sched_press;
    unsigned x_hs_base, x_hs_cap, x_hs_tmp, x_hs_off0, x_hs_left;
    bool x_unmerged;   /* the variant's own mergedregs is off (per-kernel half bank) */
      /* x_hs_off0: the first spill slot's byte offset */

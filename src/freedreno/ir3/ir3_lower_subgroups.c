@@ -969,6 +969,139 @@ is_uniform_lt32(nir_def *d)
  *   3. IDX:  (lane & 96) | inner  (or + inner, uniform inner)
  *      -> 2 (64-lane) or 4 (128-lane) read_invocation_cond_ir3 + bcsel, zero loops.
  */
+static int
+subwarp_shfl_mode(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("IR3_X_SUBWARP_SHFL");
+      v = e ? atoi(e) : 0;
+   }
+   return v;
+}
+
+static bool
+is_subwarp_uniform(nir_def *d, int depth)
+{
+   if (!d || depth > 12)
+      return false;
+   if (!d->divergent)
+      return true;
+   nir_instr *in = nir_def_instr(d);
+   if (in->type == nir_instr_type_load_const)
+      return true;
+   if (in->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(in);
+   if (alu->op == nir_op_ushr) {
+      if (is_subgroup_invocation(alu->src[0].src.ssa) &&
+          nir_src_is_const(alu->src[1].src) &&
+          nir_src_as_uint(alu->src[1].src) >= 5u)
+         return true;
+   }
+   if (alu->op == nir_op_iand) {
+      for (int i = 0; i < 2; i++) {
+         if (nir_src_is_const(alu->src[i].src) &&
+             (nir_src_as_uint(alu->src[i].src) & 0x1fu) == 0u &&
+             is_subgroup_invocation(alu->src[1 - i].src.ssa))
+            return true;
+      }
+   }
+   if (alu->op == nir_op_ult || alu->op == nir_op_uge) {
+      if (is_subgroup_invocation(alu->src[0].src.ssa) &&
+          nir_src_is_const(alu->src[1].src) &&
+          (nir_src_as_uint(alu->src[1].src) & 0x1fu) == 0u)
+         return true;
+      if (is_subgroup_invocation(alu->src[1].src.ssa) &&
+          nir_src_is_const(alu->src[0].src) &&
+          (nir_src_as_uint(alu->src[0].src) & 0x1fu) == 0u)
+         return true;
+   }
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_iadd: case nir_op_isub: case nir_op_iand: case nir_op_ior:
+   case nir_op_ixor: case nir_op_ishl: case nir_op_ushr: case nir_op_ishr:
+   case nir_op_ineg: case nir_op_inot: case nir_op_ieq:  case nir_op_ine:
+   case nir_op_ult:  case nir_op_uge:  case nir_op_ilt:  case nir_op_ige:
+   case nir_op_umin: case nir_op_umax: case nir_op_imin: case nir_op_imax:
+   case nir_op_bcsel:
+   case nir_op_ufind_msb: case nir_op_ufind_msb_rev:
+   case nir_op_find_lsb:  case nir_op_bit_count:
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+         if (!is_subwarp_uniform(alu->src[i].src.ssa, depth + 1))
+            return false;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_subwarp_idx_in_range(nir_def *d, int depth)
+{
+   if (!d || depth > 8)
+      return false;
+   nir_instr *in = nir_def_instr(d);
+   if (in->type == nir_instr_type_load_const) {
+      uint32_t v = nir_const_value_as_uint(nir_instr_as_load_const(in)->value[0], d->bit_size);
+      return v <= 31u || v == 0xffffffffu;
+   }
+   if (in->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(in);
+   switch (alu->op) {
+   case nir_op_mov:
+      return is_subwarp_idx_in_range(alu->src[0].src.ssa, depth + 1);
+   case nir_op_find_lsb:
+   case nir_op_ufind_msb:
+   case nir_op_ufind_msb_rev:
+      return d->bit_size == 32;
+   case nir_op_iand:
+      for (int i = 0; i < 2; i++) {
+         if (nir_src_is_const(alu->src[i].src) &&
+             nir_src_as_uint(alu->src[i].src) <= 31u)
+            return true;
+      }
+      return false;
+   case nir_op_umin:
+      for (int i = 0; i < 2; i++) {
+         if (nir_src_is_const(alu->src[i].src) &&
+             nir_src_as_uint(alu->src[i].src) <= 31u)
+            return true;
+      }
+      return is_subwarp_idx_in_range(alu->src[0].src.ssa, depth + 1) &&
+             is_subwarp_idx_in_range(alu->src[1].src.ssa, depth + 1);
+   case nir_op_bcsel:
+      return is_subwarp_idx_in_range(alu->src[1].src.ssa, depth + 1) &&
+             is_subwarp_idx_in_range(alu->src[2].src.ssa, depth + 1);
+   case nir_op_isub:
+      if (nir_src_is_const(alu->src[0].src) && nir_src_as_uint(alu->src[0].src) == 31u &&
+          nir_def_instr(alu->src[1].src.ssa)->type == nir_instr_type_alu) {
+         nir_op sop = nir_instr_as_alu(nir_def_instr(alu->src[1].src.ssa))->op;
+         if (sop == nir_op_ufind_msb_rev || sop == nir_op_ufind_msb || sop == nir_op_find_lsb)
+            return true;
+      }
+      return false;
+   case nir_op_iadd:
+      for (int i = 0; i < 2; i++) {
+         if (nir_src_is_const(alu->src[i].src) && nir_src_as_uint(alu->src[i].src) == 31u &&
+             nir_def_instr(alu->src[1 - i].src.ssa)->type == nir_instr_type_alu) {
+            nir_alu_instr *neg = nir_instr_as_alu(nir_def_instr(alu->src[1 - i].src.ssa));
+            if (neg->op == nir_op_ineg &&
+                nir_def_instr(neg->src[0].src.ssa)->type == nir_instr_type_alu) {
+               nir_op sop = nir_instr_as_alu(nir_def_instr(neg->src[0].src.ssa))->op;
+               if (sop == nir_op_ufind_msb_rev || sop == nir_op_ufind_msb || sop == nir_op_find_lsb)
+                  return true;
+            }
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 static nir_def *
 try_lower_subwarp_shuffle(nir_builder *b, nir_def *val, nir_def *abs_index)
 {
@@ -987,22 +1120,28 @@ try_lower_subwarp_shuffle(nir_builder *b, nir_def *val, nir_def *abs_index)
       return NULL;
    }
 
-   if (alu->op != nir_op_ior && alu->op != nir_op_iadd)
-      return NULL;
-
    nir_def *inner = NULL;
    uint64_t hi_mask = 0;
-   for (int i = 0; i < 2; i++) {
-      uint64_t m = 0;
-      if (is_lane_and_imm(alu->src[i].src.ssa, &m) &&
-          (m == 96u || m == 32u || m == 0xffffffe0u)) {
-         hi_mask = m;
-         inner = alu->src[1 - i].src.ssa;
-         break;
+   nir_op comb_op = alu->op;
+   if (subwarp_shfl_mode() > 0 && is_lane_and_imm(abs_index, &hi_mask) &&
+       (hi_mask == 96u || hi_mask == 32u || hi_mask == 0xffffffe0u)) {
+      inner = nir_imm_int(b, 0);
+      comb_op = nir_op_ior;
+   } else {
+      if (alu->op != nir_op_ior && alu->op != nir_op_iadd)
+         return NULL;
+      for (int i = 0; i < 2; i++) {
+         uint64_t m = 0;
+         if (is_lane_and_imm(alu->src[i].src.ssa, &m) &&
+             (m == 96u || m == 32u || m == 0xffffffe0u)) {
+            hi_mask = m;
+            inner = alu->src[1 - i].src.ssa;
+            break;
+         }
       }
+      if (!inner)
+         return NULL;
    }
-   if (!inner)
-      return NULL;
 
    unsigned max_sg = b->shader->info.max_subgroup_size;
    bool full_hi = (hi_mask != 32u || (max_sg > 0 && max_sg <= 64));
@@ -1093,18 +1232,45 @@ try_lower_subwarp_shuffle(nir_builder *b, nir_def *val, nir_def *abs_index)
       }
    }
 
-   /* Pattern 3: IDX -> uniform inner, 32-bit value */
-   if (!inner->divergent && val->bit_size == 32) {
+   /* Pattern 4 (IR3_X_SUBWARP_SHFL): SHFL.UP -> ior(lane & hi_mask, iadd(lane & 31, -delta)) */
+   if (subwarp_shfl_mode() > 0 && full_hi && comb_op == nir_op_ior &&
+       val->bit_size == 32 && nir_def_instr(inner)->type == nir_instr_type_alu) {
+      nir_alu_instr *ia = nir_instr_as_alu(nir_def_instr(inner));
+      if (ia->op == nir_op_iadd) {
+         for (int i = 0; i < 2; i++) {
+            uint64_t lm = 0;
+            if (is_lane_and_imm(ia->src[i].src.ssa, &lm) && lm == 31u &&
+                nir_src_is_const(ia->src[1 - i].src)) {
+               int32_t c = (int32_t)nir_src_as_uint(ia->src[1 - i].src);
+               if (c >= -31 && c <= -1) {
+                  return nir_shuffle_up_uniform_ir3(b, val, nir_imm_int(b, (uint32_t)(-c)));
+               }
+            }
+         }
+      }
+   }
+
+   /* Pattern 3: IDX -> uniform or subwarp-uniform inner, 32-bit value */
+   bool sw_uni = false;
+   if (inner->divergent && subwarp_shfl_mode() > 0 && comb_op == nir_op_ior &&
+       val->bit_size == 32 && is_subwarp_uniform(inner, 0) && is_subwarp_idx_in_range(inner, 0)) {
+      sw_uni = true;
+   }
+   if ((!inner->divergent || sw_uni) && val->bit_size == 32) {
       unsigned nchunks = (hi_mask == 32u || (max_sg > 0 && max_sg <= 64)) ? 2 : 4;
       if (max_sg > 0 && max_sg <= 32)
          nchunks = 1;
       nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *lane_hi = sw_uni ? nir_iand_imm(b, lane, 0xffffffe0u) : NULL;
       nir_def *res[4];
       for (unsigned c = 0; c < nchunks; c++) {
          unsigned base = c * 32u;
          nir_def *idx = base == 0 ? inner :
-            (alu->op == nir_op_ior ? nir_ior_imm(b, inner, base) : nir_iadd_imm(b, inner, base));
-         res[c] = nir_read_invocation_cond_ir3(b, 32, val, nir_ieq(b, lane, idx));
+            (comb_op == nir_op_ior ? nir_ior_imm(b, inner, base) : nir_iadd_imm(b, inner, base));
+         nir_def *cond = nir_ieq(b, lane, idx);
+         if (sw_uni)
+            cond = nir_iand(b, nir_ieq_imm(b, lane_hi, base), cond);
+         res[c] = nir_read_invocation_cond_ir3(b, 32, val, cond);
       }
       if (nchunks == 1)
          return res[0];
@@ -1130,6 +1296,7 @@ try_lower_subwarp_shuffle(nir_builder *b, nir_def *val, nir_def *abs_index)
  */
 struct shfl_lds_state {
    unsigned base;     /* byte offset of the rows */
+   unsigned stride;   /* 4 (scalar) or 16 (batched vec4) bytes per lane */
    bool ok, used;
 };
 
@@ -1147,10 +1314,11 @@ shfl_lds_enabled(void)
 static nir_def *
 shfl_lds(nir_builder *b, struct shfl_lds_state *st, nir_def *val, nir_def *abs_index)
 {
+   unsigned shift = (st->stride == 16) ? 4 : 2;
    nir_def *sgsz = nir_load_subgroup_size(b);
    nir_def *wbase = nir_imul(b, nir_load_subgroup_id(b), sgsz);
-   nir_def *own = nir_ishl_imm(b, nir_iadd(b, wbase, nir_load_subgroup_invocation(b)), 2);
-   nir_def *src = nir_ishl_imm(b, nir_iadd(b, wbase, nir_iand(b, abs_index, nir_iadd_imm(b, sgsz, -1))), 2);
+   nir_def *own = nir_ishl_imm(b, nir_iadd(b, wbase, nir_load_subgroup_invocation(b)), shift);
+   nir_def *src = nir_ishl_imm(b, nir_iadd(b, wbase, nir_iand(b, abs_index, nir_iadd_imm(b, sgsz, -1))), shift);
    unsigned imm_base = st->base <= 4095 ? st->base : 0;
    if (st->base > 4095) {
       own = nir_iadd_imm(b, own, st->base);
@@ -1158,11 +1326,179 @@ shfl_lds(nir_builder *b, struct shfl_lds_state *st, nir_def *val, nir_def *abs_i
    }
    nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_SUBGROUP,
                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
-   nir_store_shared(b, val, own, .base = imm_base, .align_mul = 4, .write_mask = 0x1);
+   nir_store_shared(b, val, own, .base = imm_base, .align_mul = st->stride, .write_mask = 0x1);
    nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_SUBGROUP,
                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
    st->used = true;
-   return nir_load_shared(b, 1, 32, src, .base = imm_base, .align_mul = 4);
+   return nir_load_shared(b, 1, 32, src, .base = imm_base, .align_mul = st->stride);
+}
+
+static bool
+instr_blocks_shfl_batch(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+      switch (ii->intrinsic) {
+      case nir_intrinsic_barrier:
+      case nir_intrinsic_store_shared:
+      case nir_intrinsic_load_shared:
+      case nir_intrinsic_shared_atomic:
+      case nir_intrinsic_shared_atomic_swap:
+      case nir_intrinsic_demote:
+      case nir_intrinsic_demote_if:
+      case nir_intrinsic_terminate:
+      case nir_intrinsic_terminate_if:
+         return true;
+      default:
+         return false;
+      }
+   }
+   return instr->type == nir_instr_type_call || instr->type == nir_instr_type_jump;
+}
+
+static bool
+def_depends_on_any(nir_def *d, nir_def **targets, unsigned ntargets, nir_block *blk, int depth)
+{
+   if (!d || depth > 8)
+      return true;
+   for (unsigned i = 0; i < ntargets; i++)
+      if (d == targets[i])
+         return true;
+   nir_instr *in = nir_def_instr(d);
+   if (in->block != blk)
+      return false;
+   if (in->type == nir_instr_type_alu) {
+      nir_alu_instr *a = nir_instr_as_alu(in);
+      for (unsigned i = 0; i < nir_op_infos[a->op].num_inputs; i++) {
+         if (def_depends_on_any(a->src[i].src.ssa, targets, ntargets, blk, depth + 1))
+            return true;
+      }
+      return false;
+   }
+   if (in->type == nir_instr_type_load_const)
+      return false;
+   return true;
+}
+
+static bool
+batch_shfl_lds(nir_shader *nir, struct shfl_lds_state *st)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         nir_intrinsic_instr *shfls[128];
+         unsigned n = 0;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+               if (ii->intrinsic == nir_intrinsic_shuffle &&
+                   ii->src[0].ssa->bit_size == 32 &&
+                   ii->src[0].ssa->num_components == 1 &&
+                   ii->src[1].ssa->divergent) {
+                  if (n < ARRAY_SIZE(shfls))
+                     shfls[n++] = ii;
+               }
+            }
+         }
+         if (n < 2)
+            continue;
+
+         bool used[128] = {0};
+         for (unsigned i = 0; i < n; i++) {
+            if (used[i])
+               continue;
+            nir_intrinsic_instr *group[4];
+            nir_def *gdefs[4];
+            unsigned gidx[4];
+            unsigned ng = 0;
+            group[ng] = shfls[i];
+            gdefs[ng] = &shfls[i]->def;
+            gidx[ng] = i;
+            ng++;
+            nir_def *abs_index = shfls[i]->src[1].ssa;
+
+            nir_instr *cur = nir_instr_next(&shfls[i]->instr);
+            unsigned steps = 0;
+            unsigned max_ng = (subwarp_shfl_mode() >= 3) ? 4 : 2;
+            while (cur && ng < max_ng && steps < 48) {
+               if (instr_blocks_shfl_batch(cur))
+                  break;
+               if (cur->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *ci = nir_instr_as_intrinsic(cur);
+                  if (ci->intrinsic == nir_intrinsic_shuffle &&
+                      ci->src[0].ssa->bit_size == 32 &&
+                      ci->src[0].ssa->num_components == 1 &&
+                      ci->src[1].ssa == abs_index) {
+                     int found = -1;
+                     for (unsigned k = i + 1; k < n; k++) {
+                        if (shfls[k] == ci) { found = (int)k; break; }
+                     }
+                     if (found >= 0 && !used[found] &&
+                         !def_depends_on_any(ci->src[0].ssa, gdefs, ng, block, 0)) {
+                        bool after_first = false;
+                        nir_instr *vdef = nir_def_instr(ci->src[0].ssa);
+                        if (vdef->block == block) {
+                           for (nir_instr *scan = nir_instr_next(&shfls[i]->instr);
+                                scan && scan != cur; scan = nir_instr_next(scan)) {
+                              if (scan == vdef) { after_first = true; break; }
+                           }
+                        }
+                        if (!after_first) {
+                           group[ng] = ci;
+                           gdefs[ng] = &ci->def;
+                           gidx[ng] = (unsigned)found;
+                           ng++;
+                        }
+                     }
+                  }
+               }
+               cur = nir_instr_next(cur);
+               steps++;
+            }
+
+            if (ng < 2)
+               continue;
+
+            b.cursor = nir_before_instr(&group[0]->instr);
+            nir_def *vals[4];
+            for (unsigned g = 0; g < ng; g++)
+               vals[g] = group[g]->src[0].ssa;
+            nir_def *vvec = nir_vec(&b, vals, ng);
+
+            nir_def *sgsz = nir_load_subgroup_size(&b);
+            nir_def *wbase = nir_imul(&b, nir_load_subgroup_id(&b), sgsz);
+            nir_def *own = nir_ishl_imm(&b, nir_iadd(&b, wbase, nir_load_subgroup_invocation(&b)), 4);
+            nir_def *src = nir_ishl_imm(&b, nir_iadd(&b, wbase, nir_iand(&b, abs_index, nir_iadd_imm(&b, sgsz, -1))), 4);
+            unsigned imm_base = st->base <= 4095 ? st->base : 0;
+            if (st->base > 4095) {
+               own = nir_iadd_imm(&b, own, st->base);
+               src = nir_iadd_imm(&b, src, st->base);
+            }
+            nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_SUBGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+            nir_store_shared(&b, vvec, own, .base = imm_base, .align_mul = 16,
+                             .write_mask = nir_component_mask(ng));
+            nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_SUBGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+            nir_def *loaded = nir_load_shared(&b, ng, 32, src, .base = imm_base, .align_mul = 16);
+            st->used = true;
+
+            for (unsigned g = 0; g < ng; g++) {
+               nir_def *ch = nir_channel(&b, loaded, g);
+               nir_def_replace(&group[g]->def, ch);
+               used[gidx[g]] = true;
+            }
+            impl_progress = true;
+         }
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
 }
 
 static nir_def *
@@ -1188,6 +1524,8 @@ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
       nir_def *subwarp = try_lower_subwarp_shuffle(b, val, abs_index);
       if (subwarp)
          return subwarp;
+      if (data == (void *)(uintptr_t)1)
+         return NULL;
       struct shfl_lds_state *st = data;
       if (st && st->ok && val->bit_size == 32 && val->num_components == 1)
          return shfl_lds(b, st, val, abs_index);
@@ -1200,6 +1538,8 @@ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
          return make_shuffle_mixed(b, val, abs_index, index);
    }
 
+   if (data == (void *)(uintptr_t)1)
+      return NULL;
    if (!index->divergent) {
       return shuffle_to_uniform(b, intrin->intrinsic, val, index);
    }
@@ -1221,15 +1561,28 @@ ir3_nir_lower_shuffle(nir_shader *nir, struct ir3_shader *shader)
 
    nir_divergence_analysis(nir);
    struct shfl_lds_state st = {0};
+   st.stride = 4;
    unsigned wg = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
+   bool progress = false;
    if (shfl_lds_enabled() && mesa_shader_stage_is_compute(nir->info.stage) && !nir->info.workgroup_size_variable && wg) {
       st.base = align(nir->info.shared_size, 16);
-      st.ok = st.base + align(wg, 128) * 4 <= shader->compiler->info->cs_shared_mem_size;
+      if (subwarp_shfl_mode() >= 2 &&
+          st.base + align(wg, 128) * 16 <= shader->compiler->info->cs_shared_mem_size) {
+         st.stride = 16;
+         st.ok = true;
+      } else {
+         st.ok = st.base + align(wg, 128) * 4 <= shader->compiler->info->cs_shared_mem_size;
+      }
    }
-   bool progress = nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle,
-                                                 st.ok ? &st : NULL);
+   if (st.ok && st.stride == 16) {
+      progress |= nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle, (void *)(uintptr_t)1);
+      nir_divergence_analysis(nir);
+      progress |= batch_shfl_lds(nir, &st);
+   }
+   progress |= nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle,
+                                             st.ok ? &st : NULL);
    if (st.used)
-      nir->info.shared_size = st.base + align(wg, 128) * 4;
+      nir->info.shared_size = st.base + align(wg, 128) * st.stride;
    return progress;
 }
 

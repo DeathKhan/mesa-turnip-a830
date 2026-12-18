@@ -577,7 +577,7 @@ nearest_use(struct ir3_instruction *instr)
     * prefer to get these scheduled earlier, to unlock varying
     * storage for more VS jobs:
     */
-   if (is_input(instr))
+   if (is_input(instr) && instr->block->shader->x_sched_press < 2)
       nearest /= 2;
 
    return nearest;
@@ -767,7 +767,15 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
       /* Prefer higher-ranked instructions, or in the case of a rank tie, the
        * highest latency-to-end-of-program instruction.
        */
-      if (!chosen || rank > chosen_rank ||
+      int chosen_live = chosen ? live_effect(chosen->instr) : 0;
+      if (ctx->block->shader->x_sched_press >= 1) {
+         if (!chosen || rank > chosen_rank ||
+             (rank == chosen_rank && (live < chosen_live ||
+                                      (live == chosen_live && chosen->max_delay < n->max_delay)))) {
+            chosen = n;
+            chosen_rank = rank;
+         }
+      } else if (!chosen || rank > chosen_rank ||
           (rank == chosen_rank && chosen->max_delay < n->max_delay)) {
          chosen = n;
          chosen_rank = rank;
@@ -778,6 +786,9 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
       di(chosen->instr, "dec%s: chose (%s)", mode, dec_rank_name(chosen_rank));
       return chosen;
    }
+
+   if (ctx->block->shader->x_sched_press >= 1 && defer)
+      return NULL;
 
    return choose_instr_inc(ctx, notes, defer, true);
 }
@@ -840,7 +851,17 @@ choose_instr_inc(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
 
       unsigned distance = nearest_use(n->instr);
 
-      if (!chosen || rank > chosen_rank ||
+      if (ctx->block->shader->x_sched_press >= 2) {
+         int le = live_effect(n->instr);
+         int chosen_le = chosen ? live_effect(chosen->instr) : 9999;
+         if (!chosen || distance < chosen_distance ||
+             (distance == chosen_distance && (le < chosen_le ||
+                                              (le == chosen_le && rank > chosen_rank)))) {
+            chosen = n;
+            chosen_distance = distance;
+            chosen_rank = rank;
+         }
+      } else if (!chosen || rank > chosen_rank ||
           (rank == chosen_rank && distance < chosen_distance)) {
          chosen = n;
          chosen_distance = distance;

@@ -1024,6 +1024,9 @@ struct ir3_shader_variant {
    /* nx2android IR3_X_HALFSPILL (ir3_shader.c create_variant): x_hs_try = this compile is the unmerged, spills-in-the-half-bank retry; x_spilled = RA
     * spilled; x_hs_left = spill / reload instructions the half bank could not take (still private memory) */
    bool x_hs_try, x_spilled;
+   uint8_t x_sched_press;
+   bool x_wave_remat;
+   bool x_no_ep_fs;
    unsigned x_hs_left;
 };
 
