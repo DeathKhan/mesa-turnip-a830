@@ -3449,6 +3449,55 @@ tu_copy_carries_lrz(const struct tu_image *src, const struct tu_image *dst,
           r->extent.width == dst->vk.extent.width && r->extent.height == dst->vk.extent.height;
 }
 
+static int
+tu_x_copy_reinterp_mode(void)
+{
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_COPY_REINTERP");
+      s_v = (e && e[0] >= '0' && e[0] <= '2') ? (e[0] - '0') : 1;
+   }
+   return s_v;
+}
+
+static bool
+tu_x_fmt_is_r32_class(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_R32_FLOAT || f == PIPE_FORMAT_R32_UINT ||
+          f == PIPE_FORMAT_R32_SINT || f == PIPE_FORMAT_Z32_FLOAT;
+}
+
+static bool
+tu_x_fmt_reinterp_blocked(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_Z24X8_UNORM ||
+          f == PIPE_FORMAT_X24S8_UINT || f == PIPE_FORMAT_S8_UINT ||
+          f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT || f == PIPE_FORMAT_Y8_UNORM ||
+          util_format_is_yuv(f) || util_format_is_compressed(f);
+}
+
+template <chip CHIP>
+static bool
+tu_x_copy_reinterp_ok(struct tu_cmd_buffer *cmd,
+                      const struct tu_image *src_image,
+                      const struct tu_image *dst_image,
+                      enum pipe_format src_format,
+                      enum pipe_format dst_format)
+{
+   const int mode = tu_x_copy_reinterp_mode();
+   if (!mode || CHIP < A8XX)
+      return false;
+   if (!cmd->device->physical_device->info->props.ubwc_all_formats_compatible)
+      return false;
+   if (src_image->layout[0].nr_samples != 1 || dst_image->layout[0].nr_samples != 1)
+      return false;
+   if (util_format_get_blocksize(src_format) != util_format_get_blocksize(dst_format))
+      return false;
+   if (mode == 1)
+      return tu_x_fmt_is_r32_class(src_format) && tu_x_fmt_is_r32_class(dst_format);
+   return !tu_x_fmt_reinterp_blocked(src_format) && !tu_x_fmt_reinterp_blocked(dst_format);
+}
+
 template <chip CHIP>
 static void
 tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
@@ -3546,6 +3595,9 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
       src_format = dst_format;
    } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
       dst_format = src_format;
+   } else if (tu_x_copy_reinterp_ok<CHIP>(cmd, src_image, dst_image, src_format, dst_format)) {
+      /* On a8xx UBWC is format-agnostic for equal cpp; read source with destination format directly. */
+      src_format = dst_format;
    } else {
       /* Both formats use UBWC and so neither can be reinterpreted.
        * TODO: We could do an in-place decompression of the dst instead.

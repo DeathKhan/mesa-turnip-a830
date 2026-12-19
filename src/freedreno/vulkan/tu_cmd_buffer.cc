@@ -4489,6 +4489,8 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       cmd_buffer->descriptors[i].x_blk_map = NULL;
       cmd_buffer->descriptors[i].x_blk_n = cmd_buffer->descriptors[i].x_blk_cap = cmd_buffer->descriptors[i].x_area = 0;
       cmd_buffer->descriptors[i].x_plain = false;
+      memset(cmd_buffer->descriptors[i].x_dyn_kind, 0, sizeof(cmd_buffer->descriptors[i].x_dyn_kind));
+      cmd_buffer->descriptors[i].x_dyn_mask[0] = cmd_buffer->descriptors[i].x_dyn_mask[1] = 0;
       if (cmd_buffer->descriptors[i].push_set.layout) {
          vk_descriptor_set_layout_unref(&cmd_buffer->device->vk,
                                         &cmd_buffer->descriptors[i].push_set.layout->vk);
@@ -5040,10 +5042,14 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
                if (dyn_slot && !OFFSETS_ONLY) {
                   unsigned unit = (dst - descriptors_state->dynamic_descriptors) /
                                   FDL6_TEX_CONST_DWORDS;
+                  uint8_t kind = binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? 1 : 2;
                   for (unsigned u = 0; u < binding->size / (4 * FDL6_TEX_CONST_DWORDS) &&
-                       unit + u < ARRAY_SIZE(descriptors_state->x_dyn_kind); u++)
-                     descriptors_state->x_dyn_kind[unit + u] =
-                        binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? 1 : 2;
+                       unit + u < ARRAY_SIZE(descriptors_state->x_dyn_kind); u++) {
+                     unsigned idx_u = unit + u;
+                     descriptors_state->x_dyn_kind[idx_u] = kind;
+                     if (idx_u < 128)
+                        descriptors_state->x_dyn_mask[idx_u >> 6] |= 1ull << (idx_u & 63);
+                  }
                }
 
                if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
@@ -8937,12 +8943,20 @@ tu_x_upload_dyn_area(struct tu_cmd_buffer *cmd, bool plain)
                          (unsigned) TU_X_DYN_AREA_DESCS);
    const uint32_t *src = ds->dynamic_descriptors;
    uint32_t *dst = ds->x_blk_map + ds->x_blk_n * area_dw;
-   for (unsigned u = 0; u < units; u++, src += FDL6_TEX_CONST_DWORDS, dst += FDL6_TEX_CONST_DWORDS) {
-      if (ds->x_dyn_kind[u] == 1) {
-         dst[0] = src[0];
-         dst[1] = src[1];
-      } else if (ds->x_dyn_kind[u] == 2) {
-         memcpy(dst, src, 4 * FDL6_TEX_CONST_DWORDS);
+   for (unsigned w = 0; w < 2; w++) {
+      uint64_t m = ds->x_dyn_mask[w];
+      while (m) {
+         unsigned u = (w << 6) | u_bit_scan64(&m);
+         if (u >= units)
+            break;
+         const uint32_t *su = src + u * FDL6_TEX_CONST_DWORDS;
+         uint32_t *du = dst + u * FDL6_TEX_CONST_DWORDS;
+         if (ds->x_dyn_kind[u] == 1) {
+            du[0] = su[0];
+            du[1] = su[1];
+         } else {
+            memcpy(du, su, 4 * FDL6_TEX_CONST_DWORDS);
+         }
       }
    }
    ds->x_area = ds->x_blk_n++;
@@ -8996,12 +9010,20 @@ tu_x_upload_dyn(struct tu_cmd_buffer *cmd)
       const unsigned units = ds->max_dynamic_offset_size / (4 * FDL6_TEX_CONST_DWORDS);
       const uint32_t *src = ds->dynamic_descriptors;
       uint32_t *dst = mem.map;
-      for (unsigned u = 0; u < units; u++, src += FDL6_TEX_CONST_DWORDS, dst += FDL6_TEX_CONST_DWORDS) {
-         if (ds->x_dyn_kind[u] == 1) {
-            dst[0] = src[0];
-            dst[1] = src[1];
-         } else if (ds->x_dyn_kind[u] == 2) {
-            memcpy(dst, src, 4 * FDL6_TEX_CONST_DWORDS);
+      for (unsigned w = 0; w < 2; w++) {
+         uint64_t m = ds->x_dyn_mask[w];
+         while (m) {
+            unsigned u = (w << 6) | u_bit_scan64(&m);
+            if (u >= units)
+               break;
+            const uint32_t *su = src + u * FDL6_TEX_CONST_DWORDS;
+            uint32_t *du = dst + u * FDL6_TEX_CONST_DWORDS;
+            if (ds->x_dyn_kind[u] == 1) {
+               du[0] = su[0];
+               du[1] = su[1];
+            } else {
+               memcpy(du, su, 4 * FDL6_TEX_CONST_DWORDS);
+            }
          }
       }
    }
@@ -9062,8 +9084,13 @@ tu_x_dyn_ubos(VkCommandBuffer cb, uint32_t set_idx, uint32_t count,
          dst[1] = d1;
          changed = true;
       }
-      ds->x_dyn_kind[(set_idx * slot + b->dynamic_offset_offset) /
-                     (4 * FDL6_TEX_CONST_DWORDS)] = 1;
+      unsigned u_idx = (set_idx * slot + b->dynamic_offset_offset) /
+                       (4 * FDL6_TEX_CONST_DWORDS);
+      if (u_idx < ARRAY_SIZE(ds->x_dyn_kind) && ds->x_dyn_kind[u_idx] != 1) {
+         ds->x_dyn_kind[u_idx] = 1;
+         if (u_idx < 128)
+            ds->x_dyn_mask[u_idx >> 6] |= 1ull << (u_idx & 63);
+      }
    }
    if (changed) {
       ds->max_dynamic_offset_size =
@@ -9090,7 +9117,7 @@ tu_x_ubo_supported(const struct tu_cmd_buffer *cmd)
 }
 
 static void
-tu_x_native_seed(struct tu_cmd_buffer *cmd)
+tu_x_seed_ubos(struct tu_cmd_buffer *cmd)
 {
    struct tu_descriptor_state *ds =
       &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
@@ -9109,6 +9136,14 @@ tu_x_native_seed(struct tu_cmd_buffer *cmd)
             ds->x_ubo[cst->x_ubos[i].set][cst->x_ubos[i].binding];
       }
    }
+}
+
+static void
+tu_x_native_seed(struct tu_cmd_buffer *cmd)
+{
+   struct tu_descriptor_state *ds =
+      &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   tu_x_seed_ubos(cmd);
    ds->x_native_max_vbs = cmd->state.max_vbs_bound;
    for (unsigned i = 0; i < MAX_VBS; i++) {
       ds->x_native_vb[i].base = cmd->state.vb[i].base;
@@ -9123,11 +9158,17 @@ tu_x_emit_ubo_state(struct tu_cmd_buffer *cmd, bool native)
    struct tu_descriptor_state *ds =
       &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
    if (!native)
-      tu_x_native_seed(cmd);
-   uint32_t count = 0;
-   for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++)
-      count += util_bitcount(ds->x_native_ubo_mask[n]);
-   const uint32_t size = count * 6 +
+      tu_x_seed_ubos(cmd);
+   uint32_t ubo_dwords = 0;
+   for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++) {
+      uint32_t m = ds->x_native_ubo_mask[n];
+      if (!m)
+         continue;
+      /* Each contiguous run of k slots emits one CP_LOAD_STATE6 (4 + 2*k dwords). */
+      uint32_t runs = util_bitcount(m & ~(m << 1));
+      ubo_dwords += 4 * runs + 2 * util_bitcount(m);
+   }
+   const uint32_t size = ubo_dwords +
                         (native ? 4 * ds->x_native_max_vbs + 3 : 0);
    struct tu_draw_state state = {};
    if (size) {
@@ -9138,17 +9179,27 @@ tu_x_emit_ubo_state(struct tu_cmd_buffer *cmd, bool native)
          return false;
       }
       for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++) {
+         uint32_t m = ds->x_native_ubo_mask[n];
+         if (!m)
+            continue;
          const mesa_shader_stage stage = x_ubo_stages[n];
-         u_foreach_bit (i, ds->x_native_ubo_mask[n]) {
-            tu_cs_emit_pkt7(&cs, tu6_stage2opcode(stage), 5);
-            tu_cs_emit(&cs, CP_LOAD_STATE6_0_DST_OFF(i + 1) |
+         const unsigned op = tu6_stage2opcode(stage);
+         const enum a6xx_state_block sb = tu6_stage2shadersb(stage);
+         while (m) {
+            unsigned start = ffs(m) - 1;
+            uint32_t shifted = m >> start;
+            unsigned len = (~shifted) ? (ffs(~shifted) - 1) : (32u - start);
+            tu_cs_emit_pkt7(&cs, op, 3 + 2 * len);
+            tu_cs_emit(&cs, CP_LOAD_STATE6_0_DST_OFF(start + 1) |
                            CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
                            CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
-                           CP_LOAD_STATE6_0_STATE_BLOCK(tu6_stage2shadersb(stage)) |
-                           CP_LOAD_STATE6_0_NUM_UNIT(1));
+                           CP_LOAD_STATE6_0_STATE_BLOCK(sb) |
+                           CP_LOAD_STATE6_0_NUM_UNIT(len));
             tu_cs_emit(&cs, 0);
             tu_cs_emit(&cs, 0);
-            tu_cs_emit_qw(&cs, ds->x_native_ubo[n][i]);
+            for (unsigned j = 0; j < len; j++)
+               tu_cs_emit_qw(&cs, ds->x_native_ubo[n][start + j]);
+            m &= ~(((len == 32u) ? ~0u : ((1u << len) - 1u)) << start);
          }
       }
       if (native) {

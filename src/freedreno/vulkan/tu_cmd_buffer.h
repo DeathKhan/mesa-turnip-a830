@@ -105,6 +105,7 @@ struct tu_descriptor_state
     * GPU reads), 2 anything else (whole)
     */
    uint8_t x_dyn_kind[MAX_SETS * TU_X_DYN_SLOT_BYTES / (4 * FDL6_TEX_CONST_DWORDS)];
+   uint64_t x_dyn_mask[2];
 };
 
 enum tu_cmd_dirty_bits

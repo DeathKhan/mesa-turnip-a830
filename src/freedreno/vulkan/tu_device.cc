@@ -242,7 +242,9 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                     ((getenv("IR3_X_EARLY_PREAMBLE_FS") ? (atoi(getenv("IR3_X_EARLY_PREAMBLE_FS")) & 7) : 0) << 2) |
                     ((getenv("IR3_X_PRIVATE_LDS") ? (atoi(getenv("IR3_X_PRIVATE_LDS")) & 3) : 0) << 5) |
                     ((getenv("IR3_X_SQRT_FROM_RSQ") ? (atoi(getenv("IR3_X_SQRT_FROM_RSQ")) & 3) : 0) << 7) |
-                    ((getenv("IR3_X_BYTE_REPACK") ? (atoi(getenv("IR3_X_BYTE_REPACK")) & 1) : 0) << 9);
+                    ((getenv("IR3_X_BYTE_REPACK") ? (atoi(getenv("IR3_X_BYTE_REPACK")) & 1) : 0) << 9) |
+                    ((getenv("IR3_X_TILE_OPT") ? (atoi(getenv("IR3_X_TILE_OPT")) & 31) : 0) << 10) |
+                    ((getenv("IR3_X_ATOMIC_ZEROSKIP") && atoi(getenv("IR3_X_ATOMIC_ZEROSKIP"))) ? (1u << 15) : 0);
       if (x2)
          _mesa_blake3_update(&ctx, &x2, sizeof(x2));
    }

@@ -1452,6 +1452,17 @@ kgsl_syncobj_import(struct kgsl_syncobj *s, int fd)
 /* Merges multiple kgsl_syncobjs into a single one which is only signalled
  * after all submitted syncobjs are signalled
  */
+static bool
+tu_x_kgsl_poll_syncfd(void)
+{
+   static int s_poll = -1;
+   if (__builtin_expect(s_poll < 0, 0)) {
+      const char *e = getenv("TU_KGSL_POLL_SYNCFD");
+      s_poll = (e && !atoi(e)) ? 0 : 1;
+   }
+   return s_poll != 0;
+}
+
 static VkResult
 kgsl_syncobj_merge(struct tu_device *device,
                    const struct kgsl_syncobj **syncobjs,
@@ -1466,6 +1477,11 @@ kgsl_syncobj_merge(struct tu_device *device,
       const struct kgsl_syncobj *sync = syncobjs[i];
       if (sync->state == KGSL_SYNCOBJ_STATE_SIGNALED)
          continue;
+      if (tu_x_kgsl_poll_syncfd() && sync->state == KGSL_SYNCOBJ_STATE_FD && sync->fd >= 0) {
+         struct pollfd pfd = { .fd = sync->fd, .events = POLLIN };
+         if (poll(&pfd, 1, 0) > 0 && !(pfd.revents & (POLLERR | POLLNVAL)))
+            continue;
+      }
       if (sync->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
          kgsl_syncobj_reset(&ret);
          *out = ret;
@@ -1627,6 +1643,11 @@ vk_kgsl_sync_import_sync_file(struct vk_device *device,
                               int fd)
 {
    struct vk_kgsl_syncobj *s = container_of(sync, struct vk_kgsl_syncobj, vk);
+   if (fd >= 0 && tu_x_kgsl_poll_syncfd()) {
+      struct pollfd pfd = { .fd = fd, .events = POLLIN };
+      if (poll(&pfd, 1, 0) > 0 && !(pfd.revents & (POLLERR | POLLNVAL)))
+         return kgsl_syncobj_import(&s->syncobj, -1);
+   }
    if (fd >= 0) {
       fd = os_dupfd_cloexec(fd);
       if (fd < 0) {
