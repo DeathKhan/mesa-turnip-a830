@@ -87,6 +87,8 @@ struct ir3_sched_ctx {
 
    int remaining_kills;
    int remaining_tex;
+   int block_initial_tex;
+   int block_initial_instrs;
 
    bool error;
 
@@ -741,8 +743,21 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
       if (!check_instr(ctx, notes, n->instr))
          continue;
 
+      static int s_ready_prio = -1;
+      if (s_ready_prio < 0) {
+         const char *v = getenv("IR3_X_SCHED_READY_PRIO");
+         s_ready_prio = (v && atoi(v) > 0) ? atoi(v) : 0;
+      }
       enum choose_instr_dec_rank rank;
-      if (live < 0) {
+      if (s_ready_prio >= 1) {
+         /* On Adreno 830 (alu_to_alu=3), prioritize ready (d==0) neutral instrs
+          * ahead of stalled (d>0) freeing instrs: zero reg-pressure cost while
+          * filling 3-cycle delay slots instead of emitting (nop3). */
+         if (d == 0)
+            rank = (live < 0) ? DEC_FREED_READY : DEC_FREED;
+         else
+            rank = (live < 0) ? DEC_NEUTRAL_READY : DEC_NEUTRAL;
+      } else if (live < 0) {
          /* Prioritize instrs which free up regs and can be scheduled with no
           * delay.
           */
@@ -940,9 +955,77 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
    if (chosen)
       return chosen->instr;
 
+   {
+      static int s_fs_sam_hoist = -1;
+      if (s_fs_sam_hoist < 0) {
+         const char *hv = getenv("IR3_X_FS_SAM_HOIST");
+         s_fs_sam_hoist = (hv && atoi(hv) > 0) ? atoi(hv) : 0;
+      }
+      if (s_fs_sam_hoist >= 1 &&
+          ctx->block->shader->type == MESA_SHADER_FRAGMENT &&
+          !ctx->block->in_early_preamble &&
+          ctx->remaining_tex > 0 &&
+          ctx->block_initial_tex <= 36 &&
+          ctx->block_initial_instrs <= 1600) {
+         int sy_cap = (s_fs_sam_hoist == 1) ? 4 : ((s_fs_sam_hoist == 2) ? 6 : 8);
+         if ((ctx->sy_index - ctx->first_outstanding_sy_index) < sy_cap) {
+            struct ir3_sched_node *best_sy = NULL;
+            foreach_sched_node (n, &ctx->dag->heads) {
+               if (!is_sy_producer(n->instr) ||
+                   writes_addr0(n->instr) || writes_addr1(n->instr) ||
+                   should_defer(ctx, n->instr) ||
+                   !check_instr(ctx, notes, n->instr))
+                  continue;
+               if (node_delay(ctx, n) == 0) {
+                  best_sy = n;
+                  break;
+               }
+            }
+            if (best_sy)
+               return best_sy->instr;
+         }
+      }
+   }
+
    chosen = choose_instr_dec(ctx, notes, true);
    if (chosen)
       return chosen->instr;
+
+   {
+      static int s_sam_cluster = -1;
+      if (s_sam_cluster < 0) {
+         const char *v = getenv("IR3_X_SAM_CLUSTER");
+         s_sam_cluster = (v && atoi(v) > 0) ? atoi(v) : 0;
+      }
+      bool stage_ok = (s_sam_cluster == 1 || s_sam_cluster == 2) ||
+         ((s_sam_cluster == 3 || s_sam_cluster == 4) && ctx->block->shader->type == MESA_SHADER_FRAGMENT);
+      if (s_sam_cluster >= 1 && stage_ok &&
+          ctx->sy_delay > 0 && ctx->remaining_tex > 0 &&
+          (ctx->sy_index - ctx->first_outstanding_sy_index) < 4) {
+         struct ir3_sched_node *best_sy = NULL;
+         unsigned best_d = UINT_MAX;
+         foreach_sched_node (n, &ctx->dag->heads) {
+            if (!is_sy_producer(n->instr))
+               continue;
+            if (should_defer(ctx, n->instr))
+               continue;
+            if (!check_instr(ctx, notes, n->instr))
+               continue;
+            unsigned d = node_delay(ctx, n);
+            if (!best_sy || d < best_d) {
+               best_sy = n;
+               best_d = d;
+            }
+         }
+         if (best_sy)
+            return best_sy->instr;
+         if (s_sam_cluster == 2 || s_sam_cluster == 3) {
+            chosen = choose_instr_inc(ctx, notes, true, true);
+            if (chosen)
+               return chosen->instr;
+         }
+      }
+   }
 
    chosen = choose_instr_dec(ctx, notes, false);
    if (chosen)
@@ -1215,12 +1298,15 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
 
    ctx->remaining_kills = 0;
    ctx->remaining_tex = 0;
+   ctx->block_initial_instrs = 0;
    foreach_instr_safe (instr, &ctx->unscheduled_list) {
+      ctx->block_initial_instrs++;
       if (is_kill_or_demote(instr))
          ctx->remaining_kills++;
       if (is_sy_producer(instr))
          ctx->remaining_tex++;
    }
+   ctx->block_initial_tex = ctx->remaining_tex;
 
    /* First schedule all meta:input and meta:phi instructions, followed by
     * tex-prefetch.  We want all of the instructions that load values into

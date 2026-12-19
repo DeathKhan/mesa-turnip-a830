@@ -906,9 +906,9 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          const unsigned if_dwords = 4, else_dwords = if_dwords;
          uint64_t lrz_fc_iova =
             lrz->image_view->image->iova + lrz->image_view->image->lrz_layout.lrz_fc_offset;
-         // FIXME hard-coding A7XX here and below is wrong!
+         constexpr chip FC_CHIP = CHIP >= A8XX ? A8XX : A7XX;
          uint64_t br_cur_buffer_iova =
-            lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, br_cur_buffer);
+            lrz_fc_iova + offsetof(fd_lrzfc_layout<FC_CHIP>, br_cur_buffer);
 
          /* Make sure the value is written to memory. */
          tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
@@ -924,13 +924,13 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          tu_cs_emit(cs, if_dwords + 1);
          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[1].depth_clear_val */
          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[1].depth_clear_val));
+                        lrz_fc_iova + offsetof(fd_lrzfc_layout<FC_CHIP>, buffer[1].depth_clear_val));
 
          /* } else { */
          tu_cs_emit_pkt7(cs, CP_NOP, else_dwords);
          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[0].depth_clear_val */
          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[0].depth_clear_val));
+                        lrz_fc_iova + offsetof(fd_lrzfc_layout<FC_CHIP>, buffer[0].depth_clear_val));
          /* } */
       }
    }
@@ -1038,6 +1038,14 @@ tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu_lrz_tiling_end<CHIP>(cmd, cs);
       return;
    }
+
+   static int s_sysmem_lean = -1;
+   if (s_sysmem_lean < 0) {
+      const char *e = getenv("TU_X_SYSMEM_LEAN");
+      s_sysmem_lean = (e && atoi(e) > 0) ? 1 : 0;
+   }
+   if (s_sysmem_lean && (!cmd->device->use_lrz || TU_DEBUG(NOLRZ) || !cmd->state.lrz.image_view))
+      return;
 
    tu_emit_event_write<CHIP>(cmd, &cmd->cs, FD_LRZ_FLUSH);
 }
