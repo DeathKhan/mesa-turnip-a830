@@ -368,6 +368,7 @@ struct tu_render_pass_state
    bool xfb_used;
    bool has_tess;
    bool has_mesh;
+   bool in_pass_compute;
    bool has_prim_generated_query_in_rp;
    bool has_vtx_stats_query_in_rp;
    bool has_zpass_done_sample_count_write_in_rp;
@@ -932,6 +933,8 @@ tu_restore_suspended_pass(struct tu_cmd_buffer *cmd,
 
 template <chip CHIP>
 void tu_cmd_render(struct tu_cmd_buffer *cmd, const VkOffset2D *fdm_offsets);
+template <chip CHIP>
+void tu_end_in_pass_compute(struct tu_cmd_buffer *cmd, bool stay_compute);
 
 void tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
                            uint32_t x, uint32_t y, uint32_t z);

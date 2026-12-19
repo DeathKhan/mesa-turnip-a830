@@ -4633,24 +4633,50 @@ ir3_nir_opt_sqrt_from_rsq(nir_shader *s, int mode)
 {
    bool progress = false;
    nir_foreach_function_impl (impl, s) {
+      if (mode >= 2)
+         nir_metadata_require(impl, nir_metadata_dominance);
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
-      nir_foreach_block (block, impl) {
-         /* Collect all scalar 32-bit frsq in this block (bounded scan) */
-         nir_alu_instr *rsqs[64];
-         unsigned n_rsq = 0;
-         nir_foreach_instr (instr, block) {
-            if (instr->type != nir_instr_type_alu)
-               continue;
-            nir_alu_instr *a = nir_instr_as_alu(instr);
-            if (a->op == nir_op_frsq && a->def.bit_size == 32 && a->def.num_components == 1) {
-               if (n_rsq < 64)
-                  rsqs[n_rsq++] = a;
+      /* Collect scalar 32-bit frsq across whole impl when mode >= 2, or per-block for mode == 1 */
+      nir_alu_instr *all_rsqs[256];
+      nir_block *all_rsq_blks[256];
+      unsigned n_all_rsq = 0;
+      if (mode >= 2) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (instr, blk) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a = nir_instr_as_alu(instr);
+               if (a->op == nir_op_frsq && a->def.bit_size == 32 && a->def.num_components == 1) {
+                  if (n_all_rsq < 256) {
+                     all_rsqs[n_all_rsq] = a;
+                     all_rsq_blks[n_all_rsq] = blk;
+                     n_all_rsq++;
+                  }
+               }
             }
          }
-         if (n_rsq == 0)
+         if (n_all_rsq == 0)
             continue;
+      }
+
+      nir_foreach_block (block, impl) {
+         nir_alu_instr *rsqs[64];
+         unsigned n_rsq = 0;
+         if (mode < 2) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a = nir_instr_as_alu(instr);
+               if (a->op == nir_op_frsq && a->def.bit_size == 32 && a->def.num_components == 1) {
+                  if (n_rsq < 64)
+                     rsqs[n_rsq++] = a;
+               }
+            }
+            if (n_rsq == 0)
+               continue;
+         }
 
          nir_foreach_instr_safe (instr, block) {
             if (instr->type != nir_instr_type_alu)
@@ -4662,32 +4688,61 @@ ir3_nir_opt_sqrt_from_rsq(nir_shader *s, int mode)
             unsigned xcomp = sq->src[0].swizzle[0];
 
             nir_alu_instr *match = NULL;
-            for (unsigned i = 0; i < n_rsq; i++) {
-               if (rsqs[i]->src[0].src.ssa == x && rsqs[i]->src[0].swizzle[0] == xcomp) {
-                  match = rsqs[i];
-                  break;
+            nir_block *match_blk = NULL;
+            if (mode < 2) {
+               for (unsigned i = 0; i < n_rsq; i++) {
+                  if (rsqs[i]->src[0].src.ssa == x && rsqs[i]->src[0].swizzle[0] == xcomp) {
+                     match = rsqs[i];
+                     match_blk = block;
+                     break;
+                  }
+               }
+            } else {
+               /* Prefer an frsq that already dominates sq, else an frsq dominated by sq (hoist to sq). */
+               for (unsigned i = 0; i < n_all_rsq; i++) {
+                  if (all_rsqs[i]->src[0].src.ssa != x || all_rsqs[i]->src[0].swizzle[0] != xcomp)
+                     continue;
+                  if (nir_block_dominates(all_rsq_blks[i], block)) {
+                     match = all_rsqs[i];
+                     match_blk = all_rsq_blks[i];
+                     break;
+                  }
+                  if (!match && nir_block_dominates(block, all_rsq_blks[i])) {
+                     match = all_rsqs[i];
+                     match_blk = all_rsq_blks[i];
+                  }
                }
             }
             if (!match)
                continue;
 
-            /* If fsqrt appears before frsq in the same block, hoist frsq right before fsqrt.
-             * Safe because x already dominates fsqrt (it is fsqrt's operand)!
+            /* Move match before sq if it is in the same block after sq, OR in a block strictly dominated by sq.
+             * Safe because x is sq's operand (so x dominates sq) and sq's block dominates match's block.
              */
-            bool rsq_before = false;
-            nir_foreach_instr (scan, block) {
-               if (scan == &match->instr) { rsq_before = true; break; }
-               if (scan == instr) break;
-            }
-            if (!rsq_before)
+            if (match_blk == block) {
+               bool rsq_before = false;
+               nir_foreach_instr (scan, block) {
+                  if (scan == &match->instr) { rsq_before = true; break; }
+                  if (scan == instr) break;
+               }
+               if (!rsq_before)
+                  nir_instr_move(nir_before_instr(instr), &match->instr);
+            } else if (nir_block_dominates(block, match_blk)) {
                nir_instr_move(nir_before_instr(instr), &match->instr);
+               for (unsigned i = 0; i < n_all_rsq; i++) {
+                  if (all_rsqs[i] == match) {
+                     all_rsq_blks[i] = block;
+                     break;
+                  }
+               }
+            }
 
             b.cursor = nir_before_instr(instr);
             nir_def *xs = (x->num_components == 1) ? x : nir_channel(&b, x, xcomp);
             nir_def *res;
             if (ir3_sfr_is_strictly_pos(x, xcomp, 0)) {
                res = nir_fmul(&b, xs, &match->def);
-            } else if (mode == 1 && ir3_sfr_is_nonneg(x, xcomp, 0)) {
+            } else if (mode >= 1 && ir3_sfr_is_nonneg(x, xcomp, 0)) {
                nir_def *clamped = nir_fmin(&b, &match->def, nir_imm_float(&b, 3.402823466e+38f));
                res = nir_fmul(&b, xs, clamped);
             } else {

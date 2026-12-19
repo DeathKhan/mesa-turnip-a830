@@ -742,18 +742,20 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    {
       static int wave_opt = -1;
       if (wave_opt < 0) { const char *e = getenv("IR3_X_WAVE_OPT"); wave_opt = e ? atoi(e) : 0; }
-      if (wave_opt > 0 && !v->x_spilled && v->mergedregs && !v->binning &&
+      if (wave_opt > 0 && (!v->x_spilled || (wave_opt >= 3 && v->info.stp_count <= 4)) && v->mergedregs && !v->binning &&
           (ir3_shader_compute(v) || v->type == MESA_SHADER_FRAGMENT)) {
          unsigned riw = ir3_get_reg_independent_max_waves(v, v->info.double_threadsize);
          if (v->info.max_waves < riw && v->info.max_waves <= 14) {
             unsigned orig_instrs = v->info.instrs_count;
             struct ir3_shader_variant *best = v;
-            static const struct { uint8_t sp; bool remat; } tries[3] = {
+            static const struct { uint8_t sp; bool remat; } tries[4] = {
                { 1, false },
                { 2, false },
                { 1, true  },
+               { 2, true  },
             };
-            for (unsigned ti = 0; ti < 3; ti++) {
+            unsigned ntries = wave_opt >= 3 ? 4 : 3;
+            for (unsigned ti = 0; ti < ntries; ti++) {
                if (best->info.max_waves >= riw)
                   break;
                struct ir3_shader_variant *t = alloc_variant(shader, key, NULL, mem_ctx);
@@ -773,7 +775,7 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
                if (compile_variant(shader, t) &&
                    t->info.stp_count == 0 && t->info.ldp_count == 0 &&
                    t->info.instrs_count * 10 <= orig_instrs * 12 &&
-                   (t->info.max_waves > best->info.max_waves ||
+                   (best->x_spilled || t->info.max_waves > best->info.max_waves ||
                     (t->info.max_waves == best->info.max_waves && best != v &&
                      t->info.instrs_count < best->info.instrs_count))) {
                   if (best != v)

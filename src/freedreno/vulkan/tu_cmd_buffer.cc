@@ -9233,6 +9233,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                 /* note: draw_count is 0 for indirect */
                 uint32_t draw_count)
 {
+   if (unlikely(cmd->state.rp.in_pass_compute))
+      tu_end_in_pass_compute<CHIP>(cmd, false);
    if (tu_x_drawid_desc()) {
       struct tu_descriptor_state *xds =
          &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
@@ -11216,6 +11218,20 @@ tu_mesh_emit_shader_barrier(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 }
 
+template <chip CHIP>
+void
+tu_end_in_pass_compute(struct tu_cmd_buffer *cmd, bool stay_compute)
+{
+   if (!cmd->state.rp.in_pass_compute)
+      return;
+   tu_mesh_emit_shader_barrier<CHIP>(cmd, &cmd->draw_cs);
+   if (!stay_compute) {
+      tu_set_render_mode<CHIP>(&cmd->draw_cs, {RM6_DIRECT_RENDER});
+      cmd->state.rp.in_pass_compute = false;
+   }
+}
+TU_GENX(tu_end_in_pass_compute);
+
 /* Makes CP memory writes visible to shaders. */
 template <chip CHIP>
 static void
@@ -11345,8 +11361,21 @@ tu_dispatch_in_pass(struct tu_cmd_buffer *cmd,
    struct tu_descriptor_state *descriptors =
       tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
+   static int x_inpass_batch = -1;
+   if (x_inpass_batch < 0) {
+      const char *e = getenv("TU_X_INPASS_BATCH");
+      x_inpass_batch = e && atoi(e) > 0;
+   }
    cmd->state.rp.has_mesh = true;
-   tu_mesh_emit_shader_barrier<CHIP>(cmd, cs);
+   if (x_inpass_batch) {
+      if (!cmd->state.rp.in_pass_compute) {
+         tu_mesh_emit_shader_barrier<CHIP>(cmd, cs);
+         tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+         cmd->state.rp.in_pass_compute = true;
+      }
+   } else {
+      tu_mesh_emit_shader_barrier<CHIP>(cmd, cs);
+   }
 
    const uint32_t *state = (const uint32_t *)
       ((const char *) shader->bo.bo->map +
@@ -11364,7 +11393,8 @@ tu_dispatch_in_pass(struct tu_cmd_buffer *cmd,
       tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
    }
 
-   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+   if (!x_inpass_batch)
+      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
    const uint32_t *num_groups = info->blocks;
    tu_cs_emit_regs(cs,
                    SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
@@ -11403,8 +11433,10 @@ tu_dispatch_in_pass(struct tu_cmd_buffer *cmd,
    if (emit_instrlen_workaround)
       tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
 
-   tu_mesh_emit_shader_barrier<CHIP>(cmd, cs);
-   tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
+   if (!x_inpass_batch) {
+      tu_mesh_emit_shader_barrier<CHIP>(cmd, cs);
+      tu_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
+   }
 
    /* the next dispatch outside a pass loads its program and descriptors again */
    cmd->state.compute_program_stale = true;
@@ -12558,6 +12590,8 @@ tu_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
    }
 
    if (!cmd_buffer->state.suspending) {
+      if (unlikely(cmd_buffer->state.rp.in_pass_compute))
+         TU_CALLX(cmd_buffer->device, tu_end_in_pass_compute)(cmd_buffer, false);
       tu_cs_end(&cmd_buffer->draw_cs);
       tu_cs_end(&cmd_buffer->draw_epilogue_cs);
 
@@ -12813,6 +12847,10 @@ tu_barrier(struct tu_cmd_buffer *cmd,
       enum tu_stage dst_stage = vk2tu_dst_stage(cmd->device, dstStage);
       TU_CALLX(cmd->device, tu_flush_for_stage)(cache, src_stage, dst_stage,
                                                 by_region);
+   }
+   if (unlikely(cmd->state.pass && cmd->state.rp.in_pass_compute)) {
+      bool stay_cs = (dstStage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0;
+      TU_CALLX(cmd->device, tu_end_in_pass_compute)(cmd, stay_cs);
    }
 }
 

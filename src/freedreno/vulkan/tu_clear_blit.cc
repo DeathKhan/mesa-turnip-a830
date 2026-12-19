@@ -4035,6 +4035,7 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
     * sysmem.
     */
    if (cmd->state.pass) {
+      if (unlikely(cmd->state.rp.in_pass_compute)) TU_CALLX(cmd->device, tu_end_in_pass_compute)(cmd, false);
       bool aligned = true;
       for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
          const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
