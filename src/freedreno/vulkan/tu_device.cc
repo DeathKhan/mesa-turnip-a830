@@ -251,7 +251,8 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                     ((getenv("IR3_X_FS_SAM_HOIST") ? (atoi(getenv("IR3_X_FS_SAM_HOIST")) & 3) : 0) << 1) |
                     ((getenv("IR3_X_SAM_CLUSTER") ? (atoi(getenv("IR3_X_SAM_CLUSTER")) & 7) : 0) << 3) |
                     ((getenv("IR3_X_POSTSCHED") ? (atoi(getenv("IR3_X_POSTSCHED")) & 3) : 0) << 6) |
-                    ((tu_x_dyn_slots() >> 6) << 8);
+                    ((tu_x_dyn_slots() >> 6) << 8) |
+                    ((getenv("IR3_X_UBO_ALIGN") && atoi(getenv("IR3_X_UBO_ALIGN")) >= 2) ? (1u << 16) : 0u);
       if (x3)
          _mesa_blake3_update(&ctx, &x3, sizeof(x3));
    }

@@ -3662,12 +3662,29 @@ ir3_eval_known_bits(nir_def *def, unsigned comp, unsigned depth)
 static bool
 ir3_nir_opt_ubo_align(nir_shader *s)
 {
+   static int x_ubo_align_mode = -1;
+   if (x_ubo_align_mode < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align_mode = e ? atoi(e) : 0; }
    bool progress = false;
    nir_foreach_function_impl(impl, s) {
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
       nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
+         nir_foreach_instr_safe(instr, block) {
+            if (x_ubo_align_mode >= 2 && instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->def.num_components == 1 && alu->def.bit_size == 32 &&
+                   (alu->op == nir_op_iand || alu->op == nir_op_ubfe ||
+                    alu->op == nir_op_ushr || alu->op == nir_op_ishl ||
+                    alu->op == nir_op_ior  || alu->op == nir_op_ixor)) {
+                  struct ir3_known_bits kb = ir3_eval_known_bits(&alu->def, 0, 0);
+                  if (kb.mask == ~0u) {
+                     b.cursor = nir_before_instr(instr);
+                     nir_def_replace(&alu->def, nir_imm_int(&b, kb.val));
+                     impl_progress = true;
+                     continue;
+                  }
+               }
+            }
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
