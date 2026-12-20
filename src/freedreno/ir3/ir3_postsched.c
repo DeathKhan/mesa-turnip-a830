@@ -127,12 +127,16 @@ schedule(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
    if (is_meta(instr) && (instr->opc != OPC_META_TEX_PREFETCH))
       return;
 
+   static int s_xps_dec = -1;
+   if (s_xps_dec < 0) { const char *e = getenv("IR3_X_POSTSCHED"); s_xps_dec = e ? atoi(e) : 0; }
+   unsigned elapsed = s_xps_dec >= 1 ? (1u + n->delay) : 1u;
+
    if (is_ss_producer(instr)) {
       bd->ss_delay = soft_ss_delay(instr);
    } else if (has_ss_src(instr)) {
       bd->ss_delay = 0;
    } else if (bd->ss_delay > 0) {
-      bd->ss_delay--;
+      bd->ss_delay = bd->ss_delay > elapsed ? bd->ss_delay - elapsed : 0;
    }
 
    if (is_sy_producer(instr)) {
@@ -140,7 +144,7 @@ schedule(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
    } else if (has_sy_src(instr)) {
       bd->sy_delay = 0;
    } else if (bd->sy_delay > 0) {
-      bd->sy_delay--;
+      bd->sy_delay = bd->sy_delay > elapsed ? bd->sy_delay - elapsed : 0;
    }
 }
 
@@ -320,11 +324,26 @@ choose_instr(struct ir3_postsched_ctx *ctx)
       return chosen->instr;
    }
 
-   /* Otherwise choose leader with maximum cost:
+   /* Otherwise choose leader: with IR3_X_POSTSCHED=1, minimize soft stall delay
+    * first (so a short (ss) or non-ALU wait unlocks work to hide a 60-cycle (sy)
+    * texture stall instead of immediately stalling on (sy)), breaking ties by max_delay.
     */
-   foreach_sched_node (n, &ctx->dag->heads) {
-      if (!chosen || chosen->max_delay < n->max_delay)
-         chosen = n;
+   static int s_xps_fb = -1;
+   if (s_xps_fb < 0) { const char *e = getenv("IR3_X_POSTSCHED"); s_xps_fb = e ? atoi(e) : 0; }
+   if (s_xps_fb >= 1) {
+      unsigned best_d = UINT_MAX;
+      foreach_sched_node (n, &ctx->dag->heads) {
+         unsigned d = node_delay_soft(ctx, n);
+         if (!chosen || d < best_d || (d == best_d && chosen->max_delay < n->max_delay)) {
+            chosen = n;
+            best_d = d;
+         }
+      }
+   } else {
+      foreach_sched_node (n, &ctx->dag->heads) {
+         if (!chosen || chosen->max_delay < n->max_delay)
+            chosen = n;
+      }
    }
 
    if (chosen) {
