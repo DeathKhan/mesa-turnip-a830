@@ -24,6 +24,8 @@ struct u_gralloc_ops {
    int (*get_front_rendering_usage)(struct u_gralloc *gralloc,
                                     uint64_t *out_usage);
    int (*destroy)(struct u_gralloc *gralloc);
+   /* the usage bits that ask this allocator for a compressed (UBWC) buffer */
+   int (*get_compression_usage)(struct u_gralloc *gralloc, uint64_t *out_usage);
 };
 
 struct u_gralloc {
@@ -38,6 +40,7 @@ extern struct u_gralloc *u_gralloc_imapper_api_create(void);
 extern struct u_gralloc *u_gralloc_qcom_create(void);
 extern struct u_gralloc *u_gralloc_libdrm_create(void);
 extern struct u_gralloc *u_gralloc_fallback_create(void);
+extern struct u_gralloc *u_gralloc_aimapper_create(void);
 
 /* Helpers for legacy grallocs */
 struct android_ycbcr;

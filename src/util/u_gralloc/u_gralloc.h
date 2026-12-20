@@ -60,6 +60,7 @@ enum u_gralloc_type {
    U_GRALLOC_TYPE_LIBDRM,
    U_GRALLOC_TYPE_QCOM,
    U_GRALLOC_TYPE_FALLBACK,
+   U_GRALLOC_TYPE_AIMAPPER,
    U_GRALLOC_TYPE_COUNT,
 };
 
@@ -81,6 +82,9 @@ int u_gralloc_get_front_rendering_usage(struct u_gralloc *gralloc,
                                         uint64_t *out_usage);
 
 int u_gralloc_get_type(struct u_gralloc *gralloc);
+
+int u_gralloc_get_compression_usage(struct u_gralloc *gralloc,
+                                    uint64_t *out_usage);
 
 #ifdef __cplusplus
 }

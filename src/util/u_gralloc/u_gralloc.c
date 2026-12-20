@@ -28,6 +28,8 @@ static const struct u_grallocs {
 #ifdef USE_IMAPPER4_METADATA_API
    {.type = U_GRALLOC_TYPE_GRALLOC4, .create = u_gralloc_imapper_api_create},
 #endif /* USE_IMAPPER4_METADATA_API */
+   /* IMapper 5 through its stable C API (no libui): Android 15+ Qualcomm phones */
+   {.type = U_GRALLOC_TYPE_AIMAPPER, .create = u_gralloc_aimapper_create},
    {.type = U_GRALLOC_TYPE_LIBDRM, .create = u_gralloc_libdrm_create},
    {.type = U_GRALLOC_TYPE_QCOM, .create = u_gralloc_qcom_create},
    {.type = U_GRALLOC_TYPE_FALLBACK, .create = u_gralloc_fallback_create},
@@ -153,4 +155,13 @@ int
 u_gralloc_get_type(struct u_gralloc *gralloc)
 {
    return gralloc->type;
+}
+
+int
+u_gralloc_get_compression_usage(struct u_gralloc *gralloc, uint64_t *out_usage)
+{
+   if (!gralloc || !gralloc->ops.get_compression_usage)
+      return -ENOTSUP;
+
+   return gralloc->ops.get_compression_usage(gralloc, out_usage);
 }

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/bitset.h"
+#include "util/os_misc.h"
 #include "util/rb_tree.h"
 #include "ir3_ra.h"
 #include "util/u_dynarray.h"
@@ -172,6 +174,9 @@ struct ra_spill_ctx {
 
    /* Current pvtmem offset in bytes. */
    unsigned spill_slot;
+
+   /* The slots get_spill_slot() made, in offset order (compact_spill_slots). */
+   struct util_dynarray spill_units;
 
    struct ir3_liveness *live;
 
@@ -743,6 +748,261 @@ update_src_next_use(struct ra_spill_ctx *ctx, struct ir3_register *src)
    }
 }
 
+/* Spill slot reuse (Swap2-Turnip patch 0012).
+ *
+ * get_spill_slot() gives every spilled value (or merge set) its own slot for
+ * the whole shader, so the shader's private memory is the sum of everything it
+ * ever spills, not the most it holds at once. A large spilling shader (an
+ * emulated mesh shader of 12,000 blocks) needs 16 KiB a fiber that way, and
+ * Turnip sizes the per-wave private memory BO for every fiber of every SP from
+ * it (768 MiB on the A830).
+ *
+ * Once spilling is done, the slots are placed again by when they are live: a
+ * slot is live from a store until its last reload, found by a backward
+ * dataflow over the logical CFG (memory is per fiber, so the per-thread
+ * successors are the right edges). Every store, dead ones too since they
+ * write memory, interferes with the slots live after it; two slots that never
+ * interfere can share memory. (Recording interference only at stores is
+ * enough: wherever two slots both hold a value, the later of their stores on
+ * that path saw the other one live.) Slots then get the lowest offset, with
+ * their alignment, that overlaps no placed slot they interfere with. A store
+ * only ends a slot's liveness when it writes the whole slot.
+ *
+ * Within a block ir3_lower_spill orders every spill and reload after the
+ * previous spill and before the next one, so a reload of the old tenant and a
+ * store of the new one keep their order.
+ */
+
+struct spill_unit {
+   unsigned base, size, align; /* bytes, as get_spill_slot() made them */
+   unsigned offset;            /* new base */
+   bool used, placed;
+};
+
+static void
+note_spill_unit(struct ra_spill_ctx *ctx, unsigned base, unsigned size,
+                unsigned align)
+{
+   struct spill_unit u = {.base = base, .size = size, .align = align};
+   util_dynarray_append(&ctx->spill_units, u);
+}
+
+static int
+find_spill_unit(const struct spill_unit *units, unsigned n, unsigned offset,
+                unsigned bytes)
+{
+   int lo = 0, hi = (int)n - 1;
+   while (lo <= hi) {
+      int mid = (lo + hi) / 2;
+      if (offset < units[mid].base)
+         hi = mid - 1;
+      else if (offset >= units[mid].base + units[mid].size)
+         lo = mid + 1;
+      else
+         return offset + bytes <= units[mid].base + units[mid].size ? mid : -1;
+   }
+   return -1;
+}
+
+static bool
+spill_access(struct ir3_instruction *instr, unsigned *offset, unsigned *bytes)
+{
+   unsigned elem = instr->cat6.type == TYPE_U16 ? 2 : 4;
+   if (instr->opc == OPC_SPILL_MACRO) {
+      *offset = instr->cat6.dst_offset;
+      *bytes = instr->srcs[2]->uim_val * elem;
+      return true;
+   }
+   if (instr->opc == OPC_RELOAD_MACRO) {
+      *offset = instr->srcs[1]->uim_val;
+      *bytes = instr->srcs[2]->uim_val * elem;
+      return true;
+   }
+   return false;
+}
+
+static int
+spill_range_cmp(const void *a, const void *b)
+{
+   const unsigned *ra = a, *rb = b;
+   return ra[0] < rb[0] ? -1 : ra[0] > rb[0];
+}
+
+/* Returns the new end of the spill area (the old one when nothing is done). */
+static unsigned
+compact_spill_slots(struct ra_spill_ctx *ctx, struct ir3 *ir,
+                    struct ir3_liveness *live, unsigned area_start)
+{
+   unsigned n = util_dynarray_num_elements(&ctx->spill_units, struct spill_unit);
+   struct spill_unit *units = util_dynarray_begin(&ctx->spill_units);
+   unsigned nblocks = live->block_count;
+   /* IR3_SPILL_SLOT_REUSE=0 (or debug.mesa.ir3.spill.slot.reuse=0): the old
+    * layout, one slot a value, for A/B (the shader caches do not know it).
+    */
+   const char *reuse = os_get_option("IR3_SPILL_SLOT_REUSE");
+   if (n < 2 || !nblocks || (reuse && !strcmp(reuse, "0")))
+      return ctx->spill_slot;
+
+   /* Per-block bitsets over the units: gen, kill, live-in, live-out. */
+   unsigned words = BITSET_WORDS(n);
+   if ((uint64_t)nblocks * words * sizeof(BITSET_WORD) * 4 > (256u << 20) ||
+       (uint64_t)n * words * sizeof(BITSET_WORD) > (64u << 20))
+      return ctx->spill_slot; /* too big to be worth it */
+   void *mem = ralloc_context(NULL);
+   BITSET_WORD *gen = rzalloc_array(mem, BITSET_WORD, (size_t)nblocks * words);
+   BITSET_WORD *kill = rzalloc_array(mem, BITSET_WORD, (size_t)nblocks * words);
+   BITSET_WORD *in = rzalloc_array(mem, BITSET_WORD, (size_t)nblocks * words);
+   BITSET_WORD *out = rzalloc_array(mem, BITSET_WORD, (size_t)nblocks * words);
+   BITSET_WORD *tmp = rzalloc_array(mem, BITSET_WORD, words);
+   struct ir3_block **blocks = rzalloc_array(mem, struct ir3_block *, nblocks);
+   if (!gen || !kill || !in || !out || !tmp || !blocks) {
+      ralloc_free(mem);
+      return ctx->spill_slot;
+   }
+
+   /* Map every access to its unit (all of them must fall inside one unit,
+    * else leave the layout alone); gen / kill sets.
+    */
+   foreach_block (block, &ir->block_list) {
+      unsigned b = block->index;
+      assert(b < nblocks);
+      blocks[b] = block;
+      BITSET_WORD *g = gen + (size_t)b * words, *k = kill + (size_t)b * words;
+      foreach_instr_rev (instr, &block->instr_list) {
+         unsigned offset, bytes;
+         if (!spill_access(instr, &offset, &bytes))
+            continue;
+         int u = find_spill_unit(units, n, offset, bytes);
+         if (u < 0) {
+            ralloc_free(mem);
+            return ctx->spill_slot;
+         }
+         if (instr->opc == OPC_RELOAD_MACRO) {
+            BITSET_SET(g, u);
+         } else if (offset == units[u].base && bytes == units[u].size) {
+            BITSET_CLEAR(g, u);
+            BITSET_SET(k, u);
+         }
+      }
+   }
+
+   /* in = gen | (out & ~kill), out = union of the successors' in. */
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (int b = nblocks - 1; b >= 0; b--) {
+         struct ir3_block *block = blocks[b];
+         BITSET_WORD *o = out + (size_t)b * words;
+         for (unsigned s = 0; s < 2; s++) {
+            struct ir3_block *succ = block->successors[s];
+            if (!succ)
+               continue;
+            const BITSET_WORD *si = in + (size_t)succ->index * words;
+            for (unsigned w = 0; w < words; w++)
+               o[w] |= si[w];
+         }
+         const BITSET_WORD *g = gen + (size_t)b * words;
+         const BITSET_WORD *k = kill + (size_t)b * words;
+         BITSET_WORD *i = in + (size_t)b * words;
+         for (unsigned w = 0; w < words; w++) {
+            BITSET_WORD v = g[w] | (o[w] & ~k[w]);
+            if (v != i[w]) {
+               i[w] = v;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   /* Interference: each store against the slots live after it. */
+   BITSET_WORD *edge = rzalloc_array(mem, BITSET_WORD, (size_t)n * words);
+   if (!edge) {
+      ralloc_free(mem);
+      return ctx->spill_slot;
+   }
+   foreach_block (block, &ir->block_list) {
+      unsigned b = block->index;
+      memcpy(tmp, out + (size_t)b * words, words * sizeof(BITSET_WORD));
+      foreach_instr_rev (instr, &block->instr_list) {
+         unsigned offset, bytes;
+         if (!spill_access(instr, &offset, &bytes))
+            continue;
+         int u = find_spill_unit(units, n, offset, bytes);
+         units[u].used = true;
+         if (instr->opc == OPC_RELOAD_MACRO) {
+            BITSET_SET(tmp, u);
+            continue;
+         }
+         BITSET_WORD *eu = edge + (size_t)u * words;
+         unsigned v;
+         BITSET_FOREACH_SET (v, tmp, n) {
+            if (v != (unsigned)u) {
+               BITSET_SET(eu, v);
+               BITSET_SET(edge + (size_t)v * words, u);
+            }
+         }
+         if (offset == units[u].base && bytes == units[u].size)
+            BITSET_CLEAR(tmp, u);
+      }
+   }
+
+   /* First fit in the old order (roughly the order of the first spills).
+    * Units never accessed keep no memory.
+    */
+   unsigned *ranges = rzalloc_array(mem, unsigned, (size_t)n * 2);
+   if (!ranges) {
+      ralloc_free(mem);
+      return ctx->spill_slot;
+   }
+   unsigned area_end = area_start;
+   for (unsigned u = 0; u < n; u++) {
+      if (!units[u].used)
+         continue;
+      unsigned nr = 0, v;
+      BITSET_FOREACH_SET (v, edge + (size_t)u * words, n) {
+         if (units[v].placed) {
+            ranges[nr * 2] = units[v].offset;
+            ranges[nr * 2 + 1] = units[v].offset + units[v].size;
+            nr++;
+         }
+      }
+      qsort(ranges, nr, 2 * sizeof(unsigned), spill_range_cmp);
+      unsigned offset = ALIGN_POT(area_start, units[u].align);
+      for (unsigned r = 0; r < nr; r++) {
+         if (offset + units[u].size <= ranges[r * 2])
+            break;
+         offset = MAX2(offset, ALIGN_POT(ranges[r * 2 + 1], units[u].align));
+      }
+      units[u].offset = offset;
+      units[u].placed = true;
+      area_end = MAX2(area_end, offset + units[u].size);
+   }
+
+   if (area_end >= ctx->spill_slot) {
+      ralloc_free(mem);
+      return ctx->spill_slot;
+   }
+
+   foreach_block (block, &ir->block_list) {
+      foreach_instr (instr, &block->instr_list) {
+         unsigned offset, bytes;
+         if (!spill_access(instr, &offset, &bytes))
+            continue;
+         int x = find_spill_unit(units, n, offset, bytes);
+         unsigned moved = units[x].offset + (offset - units[x].base);
+         if (instr->opc == OPC_SPILL_MACRO)
+            instr->cat6.dst_offset = moved;
+         else
+            instr->srcs[1]->uim_val = moved;
+      }
+   }
+
+   d("spill slots: %u bytes placed again in %u (%u slots)",
+     ctx->spill_slot - area_start, area_end - area_start, n);
+   ralloc_free(mem);
+   return area_end;
+}
+
 static unsigned
 get_spill_slot(struct ra_spill_ctx *ctx, struct ir3_register *reg)
 {
@@ -751,12 +1011,17 @@ get_spill_slot(struct ra_spill_ctx *ctx, struct ir3_register *reg)
          reg->merge_set->spill_slot = ALIGN_POT(ctx->spill_slot,
                                                 reg->merge_set->alignment * 2);
          ctx->spill_slot = reg->merge_set->spill_slot + reg->merge_set->size * 2;
+         note_spill_unit(ctx, reg->merge_set->spill_slot,
+                         reg->merge_set->size * 2,
+                         reg->merge_set->alignment * 2);
       }
       return reg->merge_set->spill_slot + reg->merge_set_offset * 2;
    } else {
       if (reg->spill_slot == ~0) {
          reg->spill_slot = ALIGN_POT(ctx->spill_slot, reg_elem_size(reg) * 2);
          ctx->spill_slot = reg->spill_slot + reg_size(reg) * 2;
+         note_spill_unit(ctx, reg->spill_slot, reg_size(reg) * 2,
+                         reg_elem_size(reg) * 2);
       }
       return reg->spill_slot;
    }
@@ -2257,6 +2522,8 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
 
    ctx->limit_pressure = *limit_pressure;
    ctx->spill_slot = v->pvtmem_size;
+   unsigned spill_area_start = ctx->spill_slot;
+   util_dynarray_init(&ctx->spill_units, ctx);
 
    add_base_reg(ctx, ir);
    compute_next_distance(ctx, ir);
@@ -2287,7 +2554,7 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
 
    fixup_merge_sets(*live, ir);
 
-   v->pvtmem_size = ctx->spill_slot;
+   v->pvtmem_size = compact_spill_slots(ctx, ir, *live, spill_area_start);
    ralloc_free(ctx);
 
    return true;

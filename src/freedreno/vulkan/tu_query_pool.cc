@@ -7,6 +7,8 @@
  */
 
 #include "tu_query_pool.h"
+
+#include "util/os_misc.h"
 #include "perfcntrs/freedreno_perfcntr.h"
 
 #include <fcntl.h>
@@ -1581,7 +1583,22 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
                                        .write_accum_sample_count_diff = true).value);
       tu_cs_emit_qw(cs, begin_iova);
 
-      emit_counter_barrier<CHIP>(cs);
+      /* Swap2-Turnip: no wait for idle after a query's end inside a render
+       * pass. ZPASS_DONE events reach the RB in order, so the next query's
+       * begin event cannot overtake this end event's accumulation, and a WFI
+       * does not wait for that accumulation anyway (upstream writes
+       * availability with RB_DONE_TS for that reason). Inside a pass this
+       * barrier ran once a query and a bin: a game that measures every
+       * object (Ocarina of Time: about 1,000 queries a frame) drained the
+       * pipeline that often. Nothing reads a result before the pass ends.
+       * TU_OQ_PASS_BARRIER=1 keeps the barrier (A/B).
+       */
+      static int pass_barrier = -1;
+      if (pass_barrier < 0)
+         pass_barrier = os_get_option("TU_OQ_PASS_BARRIER") &&
+                        atoi(os_get_option("TU_OQ_PASS_BARRIER")) != 0;
+      if (!pass || pass_barrier)
+         emit_counter_barrier<CHIP>(cs);
    }
 
    if (pass)

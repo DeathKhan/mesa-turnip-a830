@@ -41,6 +41,7 @@
 #include "util/libsync.h"
 #include "util/log.h"
 #include "util/os_file.h"
+#include "util/os_misc.h"
 #include "util/u_gralloc/u_gralloc.h"
 
 #include <hardware/gralloc.h>
@@ -317,8 +318,18 @@ vk_android_get_anb_layout(
       .pixel_stride = native_buffer->stride,
    };
 
-   return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
-                                            out_layouts, max_planes);
+   VkResult result = vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
+                                                       out_layouts, max_planes);
+   /* A swapchain buffer whose layout the gralloc backend cannot read (the
+    * fallback on a handle it does not know: QTI gralloc on Android 15+ has no
+    * 'gmsm' magic any more) would otherwise be laid out as the driver likes,
+    * while the display reads it as gralloc allocated it. Such buffers are
+    * asked for with a CPU read usage (vk_common_GetSwapchainGrallocUsage2ANDROID),
+    * which allocators answer with a linear buffer: say so.
+    */
+   if (result == VK_SUCCESS && out->drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+      out->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   return result;
 }
 
 VkResult
@@ -641,6 +652,36 @@ vk_android_get_front_buffer_usage(void)
    return 0;
 }
 
+/* The allocator usage bit that asks for a compressed (UBWC) buffer, for an
+ * image the display or another GPU client reads and Turnip writes: when the
+ * allocator makes one on request and the gralloc backend reads its layout
+ * back (the import then gets the QCOM_COMPRESSED modifier). Less bandwidth
+ * for the GPU's writes and the display's reads. Color attachments of 8-bit
+ * RGBA formats, no storage use, not mutable, not protected, not shared
+ * (front buffer); MESA_ANDROID_SWAPCHAIN_UBWC=0 turns it off.
+ */
+static uint64_t
+vk_android_compression_usage(VkFormat format, VkImageUsageFlags usage,
+                             VkImageCreateFlags flags, bool shared)
+{
+   const char *opt = os_get_option("MESA_ANDROID_SWAPCHAIN_UBWC");
+   if (opt && !strcmp(opt, "0"))
+      return 0;
+   const bool ubwc_format =
+      format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB ||
+      format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+   if (!ubwc_format || shared ||
+       !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+       (usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+       (flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)))
+      return 0;
+   struct u_gralloc *gralloc = vk_android_get_ugralloc();
+   uint64_t compression_usage = 0;
+   if (!gralloc || u_gralloc_get_compression_usage(gralloc, &compression_usage) != 0)
+      return 0;
+   return compression_usage;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_common_GetSwapchainGrallocUsage2ANDROID(
    VkDevice device, VkFormat format, VkImageUsageFlags imageUsage,
@@ -662,6 +703,22 @@ vk_common_GetSwapchainGrallocUsage2ANDROID(
    /* for front buffer rendering */
    if (swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID)
       *grallocProducerUsage |= vk_android_get_front_buffer_usage();
+
+   /* The fallback gralloc cannot read a buffer's layout, and the driver then
+    * treats every swapchain buffer as linear. An allocator free to pick a
+    * compressed layout for GPU render targets that the display reads (QTI
+    * gralloc picks UBWC on Android 15+ where only IMapper 5 exists, which a
+    * build against android-stub has no backend for) then shows noise. A CPU
+    * read usage makes such allocators return a linear buffer.
+    */
+   struct u_gralloc *gralloc = vk_android_get_ugralloc();
+   if (!gralloc || u_gralloc_get_type(gralloc) == U_GRALLOC_TYPE_FALLBACK)
+      *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_CPU_READ;
+
+   uint64_t compression_usage =
+      vk_android_compression_usage(format, imageUsage, 0,
+                                   swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID);
+   *grallocProducerUsage |= compression_usage;
 
    return VK_SUCCESS;
 }
@@ -1359,8 +1416,16 @@ vk_android_get_ahb_image_properties(
 
    ahb_usage_props =
       vk_find_struct(props->pNext, ANDROID_HARDWARE_BUFFER_USAGE_ANDROID);
-   if (ahb_usage_props)
-      ahb_usage_props->androidHardwareBufferUsage = ahb_usage;
+   if (ahb_usage_props) {
+      /* Android 14+ loaders take a swapchain's producer usage from here, not
+       * from vkGetSwapchainGrallocUsage*ANDROID. Only the reported usage asks
+       * for compression; the probe above stays the plain one.
+       */
+      const uint64_t compression_usage =
+         info->tiling == VK_IMAGE_TILING_OPTIMAL ?
+         vk_android_compression_usage(info->format, info->usage, info->flags, false) : 0;
+      ahb_usage_props->androidHardwareBufferUsage = ahb_usage | compression_usage;
+   }
 
    return VK_SUCCESS;
 }
