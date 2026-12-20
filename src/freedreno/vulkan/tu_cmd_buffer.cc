@@ -4495,7 +4495,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       cmd_buffer->descriptors[i].x_blk_n = cmd_buffer->descriptors[i].x_blk_cap = cmd_buffer->descriptors[i].x_area = 0;
       cmd_buffer->descriptors[i].x_plain = false;
       memset(cmd_buffer->descriptors[i].x_dyn_kind, 0, sizeof(cmd_buffer->descriptors[i].x_dyn_kind));
-      cmd_buffer->descriptors[i].x_dyn_mask[0] = cmd_buffer->descriptors[i].x_dyn_mask[1] = 0;
+      memset(cmd_buffer->descriptors[i].x_dyn_mask, 0, sizeof(cmd_buffer->descriptors[i].x_dyn_mask));
       if (cmd_buffer->descriptors[i].push_set.layout) {
          vk_descriptor_set_layout_unref(&cmd_buffer->device->vk,
                                         &cmd_buffer->descriptors[i].push_set.layout->vk);
@@ -5052,7 +5052,7 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
                        unit + u < ARRAY_SIZE(descriptors_state->x_dyn_kind); u++) {
                      unsigned idx_u = unit + u;
                      descriptors_state->x_dyn_kind[idx_u] = kind;
-                     if (idx_u < 128)
+                     if (idx_u < 256)
                         descriptors_state->x_dyn_mask[idx_u >> 6] |= 1ull << (idx_u & 63);
                   }
                }
@@ -8948,7 +8948,7 @@ tu_x_upload_dyn_area(struct tu_cmd_buffer *cmd, bool plain)
                          (unsigned) TU_X_DYN_AREA_DESCS);
    const uint32_t *src = ds->dynamic_descriptors;
    uint32_t *dst = ds->x_blk_map + ds->x_blk_n * area_dw;
-   for (unsigned w = 0; w < 2; w++) {
+   for (unsigned w = 0; w < ARRAY_SIZE(ds->x_dyn_mask); w++) {
       uint64_t m = ds->x_dyn_mask[w];
       while (m) {
          unsigned u = (w << 6) | u_bit_scan64(&m);
@@ -9015,7 +9015,7 @@ tu_x_upload_dyn(struct tu_cmd_buffer *cmd)
       const unsigned units = ds->max_dynamic_offset_size / (4 * FDL6_TEX_CONST_DWORDS);
       const uint32_t *src = ds->dynamic_descriptors;
       uint32_t *dst = mem.map;
-      for (unsigned w = 0; w < 2; w++) {
+      for (unsigned w = 0; w < ARRAY_SIZE(ds->x_dyn_mask); w++) {
          uint64_t m = ds->x_dyn_mask[w];
          while (m) {
             unsigned u = (w << 6) | u_bit_scan64(&m);
@@ -9093,7 +9093,7 @@ tu_x_dyn_ubos(VkCommandBuffer cb, uint32_t set_idx, uint32_t count,
                        (4 * FDL6_TEX_CONST_DWORDS);
       if (u_idx < ARRAY_SIZE(ds->x_dyn_kind) && ds->x_dyn_kind[u_idx] != 1) {
          ds->x_dyn_kind[u_idx] = 1;
-         if (u_idx < 128)
+         if (u_idx < 256)
             ds->x_dyn_mask[u_idx >> 6] |= 1ull << (u_idx & 63);
       }
    }

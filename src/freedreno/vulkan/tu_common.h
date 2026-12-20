@@ -87,7 +87,7 @@
 #define MAX_PUSH_CONSTANTS_SIZE 256
 #define MAX_PUSH_DESCRIPTORS 32
 #define MAX_DYNAMIC_UNIFORM_BUFFERS 16
-#define MAX_DYNAMIC_STORAGE_BUFFERS 8
+#define MAX_DYNAMIC_STORAGE_BUFFERS 24
 #define MAX_DYNAMIC_BUFFERS_SIZE                                             \
    (MAX_DYNAMIC_UNIFORM_BUFFERS + 2 * MAX_DYNAMIC_STORAGE_BUFFERS) *         \
    FDL6_TEX_CONST_DWORDS
@@ -98,7 +98,7 @@
  * sets, pipeline libraries) knows its offsets at compile time and never
  * takes the dynamic-offsets driver UBO path.  TU_X_DYN_SLOTS=0 turns it off.
  */
-#define TU_X_DYN_SLOT_DESCS 16
+#define TU_X_DYN_SLOT_DESCS 24
 #define TU_X_DYN_SLOT_BYTES (TU_X_DYN_SLOT_DESCS * 4 * FDL6_TEX_CONST_DWORDS)
 #ifdef __cplusplus
 extern "C" {
