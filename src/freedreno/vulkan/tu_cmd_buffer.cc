@@ -4773,7 +4773,7 @@ tu_cmd_end_dynamic_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 static inline int
 tu_active_vb_mode()
 {
-   static const int mode = tu_x_env_int("TU_X_ACTIVE_VB", 0);
+   const int mode = 0;
    return mode;
 }
 
@@ -9393,7 +9393,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    /* Emit state first, because it's needed for bandwidth calculations */
    uint32_t dynamic_draw_state_dirty = 0;
-   static const int bind_only = CHIP == A8XX ? tu_x_env_int("TU_X_BIND_ONLY", 0) : 0;
+   const int bind_only = 0;
    const bool dynamic = !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty);
    const uint32_t graphics = cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
    const bool bindings = bind_only && !dynamic && graphics &&

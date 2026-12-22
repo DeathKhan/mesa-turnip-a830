@@ -83,8 +83,7 @@ grok_lower_divergent_implicit_lod(nir_shader *s)
 {
    if (s->info.stage != MESA_SHADER_FRAGMENT)
       return false;
-   static int off = -1;
-   if (off < 0) { const char *e = getenv("IR3_X_NO_DIVLOD"); off = e && atoi(e) > 0; }
+   const int off = 0;
    if (off)
       return false;
 

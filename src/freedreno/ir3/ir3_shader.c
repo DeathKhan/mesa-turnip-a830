@@ -643,8 +643,7 @@ try_vectorized_cs(struct ir3_shader_variant *v)
        v->info.max_waves != ir3_get_reg_independent_max_waves(v, v->info.double_threadsize))
       return false;
 
-   const char *mode = getenv("IR3_X_NOVEC_CS");
-   return mode && atoi(mode) == 2;
+   return false;
 }
 
 static bool

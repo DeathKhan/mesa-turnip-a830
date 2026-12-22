@@ -834,7 +834,7 @@ tu_CreateDescriptorPool(VkDevice _device,
           * a cached mapping that would require manual cache maintenance.
           */
          static const bool cache_large =
-            tu_x_env_int("TU_X_DESC_CACHED", 0) == 1;
+            false;
          const bool cached = cache_large && bo_size >= (4u << 20) &&
                              device->physical_device->has_cached_coherent_memory;
          if (cached) {
@@ -1614,7 +1614,7 @@ tu_update_descriptor_sets(const struct tu_device *device,
       /* A single contiguous array with the same stride at both ends.
        * Leave cross-binding copies and mutable layouts to the element loop.
        */
-      static const bool bulk = tu_x_env_int("TU_X_DESC_BULK", 0) == 1;
+      static const bool bulk = false;
       if (bulk && src_set != dst_set && copyset->descriptorCount >= 16 &&
           (src_binding_layout->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
            src_binding_layout->type == VK_DESCRIPTOR_TYPE_SAMPLER) &&
