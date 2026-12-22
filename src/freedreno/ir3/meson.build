@@ -166,6 +166,30 @@ test('ir3_disasm',
   suite: ['freedreno'],
 )
 
+test('ir3_dce_test',
+  executable(
+    'ir3_dce_test',
+    'tests/dce.c',
+    link_with: libfreedreno_ir3,
+    link_args: ld_args_build_id,
+    dependencies: [idep_mesautil, idep_nir],
+    include_directories: [inc_freedreno, inc_include, inc_src],
+  ),
+  suite: ['freedreno'],
+)
+
+test('ir3_uses_test',
+  executable(
+    'ir3_uses_test',
+    'tests/uses.c',
+    link_with: libfreedreno_ir3,
+    link_args: ld_args_build_id,
+    dependencies: [idep_mesautil, idep_nir],
+    include_directories: [inc_freedreno, inc_include, inc_src],
+  ),
+  suite: ['freedreno'],
+)
+
 test('ir3_delay_test',
   executable(
     'ir3_delay_test',
@@ -177,3 +201,39 @@ test('ir3_delay_test',
   ),
   suite: ['freedreno'],
 )
+
+test('ir3_cs_byte_loads',
+  executable(
+    'ir3_cs_byte_loads',
+    'tests/cs_byte_loads.c',
+    dependencies: [idep_mesautil, idep_nir],
+    include_directories: [inc_freedreno, inc_include, inc_src],
+  ),
+  suite: ['freedreno'],
+)
+
+ir3_word_index = executable(
+  'ir3_word_index',
+  'tests/word_index.c',
+  link_with: libfreedreno_ir3,
+  link_args: ld_args_build_id,
+  dependencies: [idep_mesautil, idep_nir],
+  include_directories: [inc_freedreno, inc_include, inc_src],
+)
+foreach mode : ['0', '1']
+  test('ir3_word_index_' + mode, ir3_word_index,
+       args: [mode], env: ['IR3_X_WORD_INDEX=' + mode], suite: ['freedreno'])
+endforeach
+
+ir3_gs_atomic = executable(
+  'ir3_gs_atomic',
+  'tests/gs_atomic.c',
+  link_with: libfreedreno_ir3,
+  link_args: ld_args_build_id,
+  dependencies: [idep_mesautil, idep_nir],
+  include_directories: [inc_freedreno, inc_include, inc_src],
+)
+foreach mode : ['0', '1']
+  test('ir3_gs_atomic_' + mode, ir3_gs_atomic,
+       args: [mode], env: ['TU_X_GS_STORES_ALL=' + mode], suite: ['freedreno'])
+endforeach

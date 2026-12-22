@@ -8,6 +8,7 @@
  */
 
 #include "tu_cmd_buffer.h"
+#include "tu_active_vb.h"
 
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
@@ -4769,6 +4770,52 @@ tu_cmd_end_dynamic_state(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_draw_state(&cmd->draw_cs, TU_DRAW_STATE_DYNAMIC + id, cmd->state.dynamic_state[id]);
 }
 
+/* TU_X_ACTIVE_VB=1: retain every binding in the CPU shadow. Build the
+ * self-contained draw state once, at draw time, when the pipeline's active
+ * bindings are known. A draw skipped by binning cannot supply any slot.
+ */
+static inline int
+tu_active_vb_mode()
+{
+   static const int mode = tu_x_env_int("TU_X_ACTIVE_VB", 0);
+   return mode;
+}
+
+static inline bool
+tu_defer_vertex_buffers(const struct tu_cmd_buffer *cmd)
+{
+   return tu_active_vb_mode() > 0 &&
+          cmd->device->physical_device->info->chip == A8XX &&
+          !cmd->draw_cs.x_chunk;
+}
+
+static void
+tu_build_vertex_buffers(struct tu_cmd_buffer *cmd, uint32_t mask)
+{
+   STATIC_ASSERT(MAX_VBS == 32);
+   assert(mask);
+   struct tu_cs cs;
+   cmd->state.vertex_buffers = tu_cs_draw_state(
+      &cmd->sub_cs, &cs, 4 * util_bitcount(mask));
+   u_foreach_bit(i, mask) {
+      tu_cs_emit_regs(&cs,
+                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+   }
+   cmd->state.vertex_buffer_mask = mask;
+   cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
+}
+
+static inline void
+tu_vertex_bindings_changed(struct tu_cmd_buffer *cmd)
+{
+   if (tu_defer_vertex_buffers(cmd)) {
+      cmd->state.vertex_buffers = {};
+   } else if (cmd->state.max_vbs_bound) {
+      tu_build_vertex_buffers(cmd, BITFIELD_MASK(cmd->state.max_vbs_bound));
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
                          uint32_t firstBinding,
@@ -4779,7 +4826,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
                          const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   struct tu_cs cs;
 
    const uint32_t old_max_vbs_bound = cmd->state.max_vbs_bound;
    cmd->state.max_vbs_bound = MAX2(
@@ -4812,17 +4858,7 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
    if (!changed)
       return;
 
-   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
-   cmd->state.vertex_buffers =
-      tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size);
-
-   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
-      tu_cs_emit_regs(&cs,
-                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
-                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
-   }
-
-   cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
+   tu_vertex_bindings_changed(cmd);
 }
 
 template <chip CHIP>
@@ -4918,7 +4954,7 @@ tu6_emit_bindless_bases(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_emit_bindless_invalidate<CHIP>(cs, !compute, compute);
 }
 
-template <chip CHIP>
+template <chip CHIP, bool defer_group = false>
 static void
 tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
                          VkPipelineBindPoint bind_point)
@@ -4957,7 +4993,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
       /* note: this also avoids emitting draw states before renderpass clears,
        * which may use the 3D clear path (for MSAA cases)
        */
-      if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+      if (!defer_group && !(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
          tu_cs_emit_pkt7(&cmd->draw_cs, CP_SET_DRAW_STATE, 3);
          tu_cs_emit_draw_state(&cmd->draw_cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
       }
@@ -5189,7 +5225,7 @@ tu_x_can_bind_offsets(struct tu_cmd_buffer *cmd,
                       const VkBindDescriptorSetsInfoKHR *info)
 {
    if (cmd->device->physical_device->info->chip != A8XX ||
-       !tu_x_dyn_slots() || tu_x_ubo_state() || tu_x_drawid_desc())
+       !tu_x_dyn_slots() || tu_x_drawid_desc())
       return false;
 
    VK_FROM_HANDLE(tu_pipeline_layout, layout, info->layout);
@@ -9225,6 +9261,54 @@ tu_x_emit_ubo_state(struct tu_cmd_buffer *cmd, bool native)
    return true;
 }
 
+template <bool include_bases = false>
+static inline void
+tu_emit_changed_groups(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                       uint32_t dirty, uint32_t dynamic_draw_state_dirty,
+                       bool dirty_fs_params, bool dirty_lrz)
+{
+   /* emit draw states that were just updated */
+   uint32_t draw_state_count =
+      util_bitcount(dynamic_draw_state_dirty) +
+      ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
+      ((dirty & TU_CMD_DIRTY_DESC_SETS) ? (include_bases ? 2 : 1) : 0) +
+      ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
+      ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
+      (dirty_fs_params ? 1 : 0) +
+      (dirty_lrz ? 1 : 0);
+
+   if (draw_state_count > 0)
+      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
+
+   if (include_bases && (dirty & TU_CMD_DIRTY_DESC_SETS))
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
+   if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
+   if (dirty & TU_CMD_DIRTY_DESC_SETS) {
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
+   }
+   if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
+   u_foreach_bit (i, dynamic_draw_state_dirty) {
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i,
+                            cmd->state.dynamic_state[i]);
+   }
+   if (dirty & TU_CMD_DIRTY_VS_PARAMS)
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
+   if (dirty_fs_params)
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
+   if (dirty_lrz) {
+      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
+   }
+}
+
+/* These groups have dedicated emitters below. None is an input to
+ * tu_emit_draw_state (tu_pipeline.cc). Unknown dirty bits take the full path.
+ */
+static constexpr uint32_t tu_binding_changes =
+   TU_CMD_DIRTY_VERTEX_BUFFERS | TU_CMD_DIRTY_DESC_SETS |
+   TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+
 template <chip CHIP>
 static VkResult
 tu6_draw_common(struct tu_cmd_buffer *cmd,
@@ -9261,16 +9345,25 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
             cmd->vk.dynamic_graphics_state.ia.primitive_restart_index));
    }
 
-   if (!cmd->state.vertex_buffers.iova && cmd->state.max_vbs_bound) {
-      struct tu_cs vb_cs;
-      cmd->state.vertex_buffers = tu_cs_draw_state(
-         &cmd->sub_cs, &vb_cs, 4 * cmd->state.max_vbs_bound);
-      for (unsigned i = 0; i < cmd->state.max_vbs_bound; i++) {
-         tu_cs_emit_regs(&vb_cs,
-            A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
-            A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+   if (cmd->state.max_vbs_bound) {
+      const auto *dyn = &cmd->vk.dynamic_graphics_state;
+      const uint32_t all = BITFIELD_MASK(cmd->state.max_vbs_bound);
+      const bool known = CHIP == A8XX && tu_defer_vertex_buffers(cmd) &&
+         BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VI_BINDINGS_VALID);
+      const uint32_t need = tu_active_vb_mask(all, known ? dyn->vi_bindings_valid : 0);
+      if (tu_active_vb_rebuild(cmd->state.vertex_buffers.iova,
+                               cmd->state.vertex_buffer_mask, need)) {
+         tu_build_vertex_buffers(cmd, need);
+         if (unlikely(tu_active_vb_mode() == 2)) {
+            static thread_local unsigned builds, slots, emitted;
+            slots += cmd->state.max_vbs_bound;
+            emitted += util_bitcount(need);
+            if (++builds == 32768) {
+               mesa_logi("active VB: %u states, %u bound slots, %u emitted", builds, slots, emitted);
+               builds = slots = emitted = 0;
+            }
+         }
       }
-      cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
    }
    if (cs->x_chunk) {
       cs->x_chunk->unsafe |= cmd->state.program.uses_bindless_base_addrs ||
@@ -9304,10 +9397,13 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    /* Emit state first, because it's needed for bandwidth calculations */
    uint32_t dynamic_draw_state_dirty = 0;
-   if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
-       (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
+   static const int bind_only = CHIP == A8XX ? tu_x_env_int("TU_X_BIND_ONLY", 0) : 0;
+   const bool dynamic = !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty);
+   const uint32_t graphics = cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   const bool bindings = bind_only && !dynamic && graphics &&
+                         !(graphics & ~tu_binding_changes);
+   if (dynamic || (graphics && !bindings))
       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
-   }
 
    /* Primitive restart value works in non-indexed draws, we have to disable
     * prim restart for such draws since we may read stale restart index.
@@ -9394,6 +9490,37 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    uint32_t dirty = cmd->state.dirty;
    if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
       return VK_SUCCESS;
+
+   /* Keep the common accounting, cache flush, index mode transition and UBO
+    * work above. An index mode transition can dirty restart state after the
+    * initial check, so check again before bypassing the remaining tests.
+    */
+   if (bindings && !(dirty & ~tu_binding_changes) &&
+       BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty)) {
+      /* TU_X_BIND_ONLY=3: the bases and the load group are adjacent here.
+       * Reserve once, preserving group order, flags and payloads. The full
+       * path can emit MSAA state between them and must keep both packets.
+       */
+      if (bind_only == 3 && (dirty & TU_CMD_DIRTY_DESC_SETS)) {
+         assert(cs == &cmd->draw_cs);
+         tu6_emit_descriptor_sets<CHIP, true>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+         tu_emit_changed_groups<true>(cmd, cs, dirty, 0, false, false);
+      } else {
+         if (dirty & TU_CMD_DIRTY_DESC_SETS)
+            tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+         tu_emit_changed_groups(cmd, cs, dirty, 0, false, false);
+      }
+      tu_cs_sanity_check(cs);
+      cmd->state.dirty &= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      if (unlikely(bind_only == 2)) {
+         static thread_local unsigned count;
+         if (++count == 65536) {
+            mesa_logi("binding-only draws: %u", count);
+            count = 0;
+         }
+      }
+      return VK_SUCCESS;
+   }
 
    struct tu_tess_params *tess_params = &cmd->state.tess_params;
    if ((dirty & TU_CMD_DIRTY_TESS_PARAMS) ||
@@ -9555,38 +9682,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                                cmd->state.dynamic_state[i]);
       }
    } else {
-      /* emit draw states that were just updated */
-      uint32_t draw_state_count =
-         util_bitcount(dynamic_draw_state_dirty) +
-         ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
-         (dirty_fs_params ? 1 : 0) +
-         (dirty_lrz ? 1 : 0);
-
-      if (draw_state_count > 0)
-         tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
-
-      if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
-      if (dirty & TU_CMD_DIRTY_DESC_SETS) {
-         /* tu6_emit_descriptor_sets emitted the cmd->state.desc_sets draw state. */
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
-      }
-      if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
-      u_foreach_bit (i, dynamic_draw_state_dirty) {
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i,
-                               cmd->state.dynamic_state[i]);
-      }
-      if (dirty & TU_CMD_DIRTY_VS_PARAMS)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
-      if (dirty_fs_params)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
-      if (dirty_lrz) {
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
-      }
+      tu_emit_changed_groups(cmd, cs, dirty, dynamic_draw_state_dirty,
+                             dirty_fs_params, dirty_lrz);
    }
 
    tu_cs_sanity_check(cs);
@@ -11849,19 +11946,8 @@ tu_x_draw_chip(VkCommandBuffer cb, const struct tu_x_draw *d)
          cmd->state.vb[b].base = base;
          cmd->state.vb[b].size = size;
       }
-      if (changed) {
-         struct tu_cs cs;
-         cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
-         cmd->state.vertex_buffers =
-            tu_cs_draw_state(&cmd->sub_cs, &cs,
-                             cmd->state.vertex_buffers.size);
-         for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
-            tu_cs_emit_regs(&cs,
-                            A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
-                            A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
-         }
-         cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
-      }
+      if (changed)
+         tu_vertex_bindings_changed(cmd);
    }
 
    if (!d->indexed) {

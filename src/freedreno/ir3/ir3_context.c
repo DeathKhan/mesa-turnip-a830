@@ -307,6 +307,20 @@ grok_lower_divergent_implicit_lod(nir_shader *s)
    return any;
 }
 
+/* Do not capture pointers owned by a different variant or its NIR. */
+static bool
+can_share_wave_nir(const struct ir3_shader_variant *so)
+{
+   if (so->constant_data || so->constant_data_size || so->imm_state.values)
+      return false;
+   const struct ir3_ubo_analysis_state *ubo = &so->const_state->ubo_state;
+   for (unsigned i = 0; i < ARRAY_SIZE(ubo->range); i++) {
+      if (ubo->range[i].ubo.global_base)
+         return false;
+   }
+   return true;
+}
+
 struct ir3_context *
 ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
                  struct ir3_shader_variant *so)
@@ -356,6 +370,17 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
     * although should be done further up the stack to avoid
     * creating duplicate variants..
     */
+
+   struct ir3_wave_nir *wave = so->wave_nir;
+   if (wave && wave->nir) {
+      assert((so->type == MESA_SHADER_FRAGMENT ||
+              so->type == MESA_SHADER_COMPUTE) && so->x_sched_press);
+      ctx->s = nir_shader_clone(ctx, wave->nir);
+      *so->const_state = wave->consts;
+      so->shader_options = wave->options;
+      so->prefetch_bary_type = wave->prefetch_bary_type;
+      goto analyze;
+   }
 
    ctx->s = nir_shader_clone(ctx, shader->nir);
    ir3_nir_lower_variant(so, &shader->options.nir_options, ctx->s);
@@ -433,11 +458,12 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
    if (x_sink_all < 0) { const char *e = getenv("IR3_X_SINK_ALL"); x_sink_all = e ? atoi(e) : 0; }
    if (x_sink_all > 0) {
       nir_move_options opts = nir_move_const_undef | nir_move_copies | nir_move_load_ubo | nir_move_comparisons;
-      if (x_sink_all >= 2) opts |= nir_move_alu;
+      if (x_sink_all >= 2 && !(so->type == MESA_SHADER_FRAGMENT && so->x_keep_alu_fs))
+         opts |= nir_move_alu;
       NIR_PASS(_, ctx->s, nir_opt_sink, opts);
    }
    bool vectorized = false;
-   if (!((x_novec_cs && mesa_shader_stage_is_compute(ctx->s->info.stage)) ||
+   if (!((x_novec_cs && !ctx->so->x_try_vec_cs && mesa_shader_stage_is_compute(ctx->s->info.stage)) ||
          (x_novec_fs && ctx->s->info.stage == MESA_SHADER_FRAGMENT)))
       NIR_PASS(vectorized, ctx->s, nir_opt_vectorize, ir3_nir_vectorize_filter,
                NULL);
@@ -462,6 +488,18 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
 
    NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);
 
+   /* Scheduler pressure and rematerialization first affect the backend.
+    * Save the lowering outputs together and give each retry a private NIR.
+    * If the original was ineligible, use normal lowering for every retry.
+    */
+   if (wave && !so->x_sched_press && can_share_wave_nir(so)) {
+      wave->nir = nir_shader_clone(wave, ctx->s);
+      wave->consts = *so->const_state;
+      wave->options = so->shader_options;
+      wave->prefetch_bary_type = so->prefetch_bary_type;
+   }
+
+analyze:
    /* This has to go at the absolute end to make sure that all SSA defs are
     * correctly marked.
     */

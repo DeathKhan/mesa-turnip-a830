@@ -590,6 +590,7 @@ struct tu_cmd_state
    /* saved states to re-emit in TU_CMD_DIRTY_DRAW_STATE case */
    struct tu_draw_state dynamic_state[TU_DYNAMIC_STATE_COUNT];
    struct tu_draw_state vertex_buffers;
+   uint32_t vertex_buffer_mask; /* slots in the saved VB packet, not all bound slots */
    struct tu_draw_state shader_const;
    struct tu_draw_state desc_sets;
    struct tu_draw_state load_state;

@@ -6191,7 +6191,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
       progress |= IR3_PASS(ir, ir3_shared_fold);
    } while (progress);
 
-   progress = IR3_PASS(ir, ir3_create_alias_tex_regs);
+   progress = !so->x_plain_tex && IR3_PASS(ir, ir3_create_alias_tex_regs);
    progress |= IR3_PASS(ir, ir3_create_alias_rt, so);
 
    if (IR3_PASS(ir, ir3_imm_const_to_preamble, so)) {

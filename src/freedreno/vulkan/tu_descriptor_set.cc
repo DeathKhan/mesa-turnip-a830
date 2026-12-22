@@ -829,8 +829,22 @@ tu_CreateDescriptorPool(VkDevice _device,
 
    if (bo_size) {
       if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)) {
-         ret = tu_bo_init_new(device, &pool->base, &pool->bo, bo_size,
-                              TU_BO_ALLOC_ALLOW_DUMP, "descriptor pool");
+         /* Large arrays can be read back repeatedly by descriptor copies.
+          * Keep the usual write-combined mapping for small pools. Never use
+          * a cached mapping that would require manual cache maintenance.
+          */
+         static const bool cache_large =
+            tu_x_env_int("TU_X_DESC_CACHED", 0) == 1;
+         const bool cached = cache_large && bo_size >= (4u << 20) &&
+                             device->physical_device->has_cached_coherent_memory;
+         if (cached) {
+            ret = tu_bo_init_new_cached(device, &pool->base, &pool->bo, bo_size,
+                                        TU_BO_ALLOC_ALLOW_DUMP, "descriptor pool");
+         }
+         if (!cached || ret != VK_SUCCESS) {
+            ret = tu_bo_init_new(device, &pool->base, &pool->bo, bo_size,
+                                 TU_BO_ALLOC_ALLOW_DUMP, "descriptor pool");
+         }
          if (ret)
             goto fail_alloc;
 
@@ -1596,6 +1610,23 @@ tu_update_descriptor_sets(const struct tu_device *device,
        * and non-mutable descriptor types.
        */
       uint32_t copy_size = MIN2(src_binding_layout->size, dst_binding_layout->size);
+
+      /* A single contiguous array with the same stride at both ends.
+       * Leave cross-binding copies and mutable layouts to the element loop.
+       */
+      static const bool bulk = tu_x_env_int("TU_X_DESC_BULK", 0) == 1;
+      if (bulk && src_set != dst_set && copyset->descriptorCount >= 16 &&
+          (src_binding_layout->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           src_binding_layout->type == VK_DESCRIPTOR_TYPE_SAMPLER) &&
+          src_binding_layout->type == dst_binding_layout->type &&
+          src_binding_layout->size == dst_binding_layout->size &&
+          copyset->srcArrayElement < src_binding_layout->array_size &&
+          copyset->dstArrayElement < dst_binding_layout->array_size &&
+          copyset->descriptorCount <= src_binding_layout->array_size - copyset->srcArrayElement &&
+          copyset->descriptorCount <= dst_binding_layout->array_size - copyset->dstArrayElement) {
+         memcpy(dst_ptr, src_ptr, (size_t) copy_size * copyset->descriptorCount);
+         continue;
+      }
 
       for (j = 0; j < copyset->descriptorCount; ++j) {
          memcpy(dst_ptr, src_ptr, copy_size);

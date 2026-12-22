@@ -241,6 +241,14 @@ libvulkan_freedreno = shared_library(
   install : true,
 )
 
+if with_tests or with_tools.contains('freedreno')
+  test(
+    'tu_active_vb',
+    executable('tu_active_vb', 'tests/active_vb.c'),
+    suite : ['freedreno'],
+  )
+endif
+
 if with_symbols_check
   test(
     'tu symbols check',

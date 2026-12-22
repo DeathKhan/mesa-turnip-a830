@@ -5,6 +5,7 @@
 
 #include "compiler/nir/nir_builder.h"
 #include "ir3_nir.h"
+#include "ir3_compiler.h"
 
 /**
  * This pass moves to NIR certain offset computations for different I/O
@@ -157,6 +158,28 @@ scalarize_load(nir_intrinsic_instr *intrinsic, nir_builder *b)
    nir_instr_remove(&intrinsic->instr);
 }
 
+/* For a word index only, (addr & ~3u) >> 2 == addr >> 2, even
+ * on wraparound. Preserve the byte address and all other users.
+ */
+static nir_def *
+word_index_base(nir_def *offset)
+{
+   if (offset->num_components != 1 || offset->bit_size != 32 ||
+       nir_def_instr(offset)->type != nir_instr_type_alu)
+      return offset;
+   nir_alu_instr *mask_op = nir_instr_as_alu(nir_def_instr(offset));
+   if (mask_op->op != nir_op_iand)
+      return offset;
+   for (unsigned i = 0; i < 2; i++) {
+      nir_def *base = mask_op->src[1 - i].src.ssa;
+      nir_scalar mask = nir_scalar_chase_alu_src(nir_get_scalar(offset, 0), i);
+      if (base->num_components == 1 && nir_scalar_is_const(mask) &&
+          nir_scalar_as_uint(mask) == 0xfffffffcu)
+         return base;
+   }
+   return offset;
+}
+
 static bool
 lower_offset_for_ssbo(nir_intrinsic_instr *intrinsic, nir_builder *b,
                       unsigned ir3_ssbo_opcode, uint8_t offset_src_idx,
@@ -236,6 +259,10 @@ lower_offset_for_ssbo(nir_intrinsic_instr *intrinsic, nir_builder *b,
    assert(!nir_intrinsic_has_base(intrinsic));
 
    if (extra_shift > 0) {
+      if (extra_shift == 2 && ir3_ssbo_opcode == nir_intrinsic_load_ssbo_ir3 &&
+          c->info->props.has_isam_v && b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+          ir3_x_word_index_enabled())
+         offset = word_index_base(offset);
       offset = nir_ushr_imm(b, offset, extra_shift);
    } else {
       offset = nir_ishl_imm(b, offset, -extra_shift);

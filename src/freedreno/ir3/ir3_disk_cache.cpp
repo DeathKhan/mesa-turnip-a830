@@ -58,9 +58,10 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
    /* The same IR3 experiment may also be used outside Turnip. Keep its
     * revisioned option identity in this cache's namespace as well.
     */
-   if (ir3_x_material_vectorize_enabled()) {
-      const uint32_t material_vectorize = ir3_x_options_hash_key();
-      _mesa_blake3_update(&ctx, &material_vectorize, sizeof(material_vectorize));
+   if (ir3_x_material_vectorize_enabled() || ir3_x_fs_sink_trial_enabled() ||
+       ir3_x_wave_nir_enabled() || ir3_x_word_index_enabled()) {
+      const uint32_t options = ir3_x_options_hash_key();
+      _mesa_blake3_update(&ctx, &options, sizeof(options));
    }
    _mesa_blake3_final(&ctx, blake3);
 

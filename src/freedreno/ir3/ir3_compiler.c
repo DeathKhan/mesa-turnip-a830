@@ -23,6 +23,46 @@ ir3_x_material_vectorize_enabled(void)
    return debug_get_option_ir3_x_material_vectorize();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_word_index, "IR3_X_WORD_INDEX", false)
+
+bool
+ir3_x_word_index_enabled(void)
+{
+   return debug_get_option_ir3_x_word_index();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_wave_nir, "IR3_X_WAVE_NIR", false)
+
+bool
+ir3_x_wave_nir_enabled(void)
+{
+   return debug_get_option_ir3_x_wave_nir();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_fs_sink_trial, "IR3_X_FS_SINK_TRIAL", false)
+
+bool
+ir3_x_fs_sink_trial_enabled(void)
+{
+   return debug_get_option_ir3_x_fs_sink_trial();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_vs_tex_layout, "IR3_X_VS_TEX_LAYOUT", false)
+
+bool
+ir3_x_vs_tex_layout_enabled(void)
+{
+   return debug_get_option_ir3_x_vs_tex_layout();
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_cs_byte_loads, "IR3_X_CS_BYTE_LOADS", false)
+
+bool
+ir3_x_cs_byte_loads_enabled(void)
+{
+   return debug_get_option_ir3_x_cs_byte_loads();
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_cas_licm, "IR3_X_CAS_LICM", false)
 
 bool
@@ -304,6 +344,11 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
 
    ir3_compiler_debug_init();
    (void) ir3_x_material_vectorize_enabled();
+   (void) ir3_x_cs_byte_loads_enabled();
+   (void) ir3_x_vs_tex_layout_enabled();
+   (void) ir3_x_fs_sink_trial_enabled();
+   (void) ir3_x_wave_nir_enabled();
+   (void) ir3_x_word_index_enabled();
 
    compiler->dev = dev;
    compiler->dev_id = dev_id;

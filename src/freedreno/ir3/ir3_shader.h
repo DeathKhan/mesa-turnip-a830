@@ -666,6 +666,16 @@ struct ir3_shader_output {
    bool half;
 };
 
+/* Only shared by the scheduling attempts of a single fragment or compute variant.
+ * Take this snapshot before divergence analysis and backend emission.
+ */
+struct ir3_wave_nir {
+   struct nir_shader *nir;
+   struct ir3_const_state consts;
+   struct ir3_shader_options options;
+   enum ir3_bary prefetch_bary_type;
+};
+
 /**
  * Shader variant which contains the actual hw shader instructions,
  * and necessary info for shader state setup.
@@ -709,6 +719,9 @@ struct ir3_shader_variant {
    void *constant_data;
 
    struct ir3_disasm_info disasm_info;
+
+   /* Owned by the initial variant. Never serialized or retained by retries. */
+   struct ir3_wave_nir *wave_nir;
 
    /*
     * Below here is serialized when written to disk cache:
@@ -1026,7 +1039,14 @@ struct ir3_shader_variant {
    bool x_hs_try, x_spilled;
    uint8_t x_sched_press;
    bool x_wave_remat;
+   bool x_wave_remat_possible; /* RA found a tighter limit for this schedule */
    bool x_no_ep_fs;
+   /* Per-stage alternate compiles share one byte in the cached variant. */
+   union {
+      bool x_try_vec_cs; /* allow compute ALU vectorization */
+      bool x_keep_alu_fs; /* leave fragment arithmetic at its original site */
+   };
+   bool x_plain_tex; /* Keep texture source collects in the alternate VS. */
    unsigned x_hs_left;
 };
 

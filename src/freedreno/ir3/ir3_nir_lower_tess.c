@@ -4,6 +4,7 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #include "ir3_compiler.h"
 #include "ir3_nir.h"
 
@@ -1011,6 +1012,81 @@ gs_writes_memory(nir_intrinsic_instr *intr)
    }
 }
 
+/* Only move definitions whose users all move with the loop. In particular,
+ * a phi after the loop may observe an atomic's result on the other threads.
+ */
+static bool
+gs_loop_local(nir_def *def, nir_loop *loop)
+{
+   nir_foreach_use_including_if (use, def) {
+      nir_cf_node *node = nir_src_is_if(use) ? &nir_src_use_if(use)->cf_node :
+                          &nir_src_use_instr(use)->block->cf_node;
+      while (node && node != &loop->cf_node)
+         node = node->parent;
+      if (!node)
+         return false;
+   }
+   return true;
+}
+
+/* Packed SSBO writes often start with an atomic read, then retry a CAS
+ * until it succeeds. Guard the entire update once. This avoids a predicate
+ * and a zero-result phi on every retry. Keep the atomics and their order
+ * intact, and never predicate subgroup operations, barriers or vertex I/O.
+ */
+static bool
+gs_guard_atomic_loop(nir_builder *b, nir_intrinsic_instr *seed,
+                     nir_intrinsic_instr *swap)
+{
+   if (seed->intrinsic != nir_intrinsic_ssbo_atomic ||
+       swap->intrinsic != nir_intrinsic_ssbo_atomic_swap ||
+       nir_intrinsic_atomic_op(swap) != nir_atomic_op_cmpxchg ||
+       nir_block_last_instr(seed->instr.block) != &seed->instr)
+      return false;
+
+   nir_loop *loop = nir_block_get_following_loop(seed->instr.block);
+   if (!loop || nir_block_last_phi_instr(nir_loop_successor_block(loop)) ||
+       !gs_loop_local(&seed->def, loop))
+      return false;
+
+   bool found = false;
+   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
+      nir_foreach_instr (instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_alu:
+         case nir_instr_type_load_const:
+         case nir_instr_type_phi:
+            break;
+         case nir_instr_type_intrinsic:
+            if (instr == &swap->instr)
+               found = true;
+            else if (nir_instr_as_intrinsic(instr)->intrinsic !=
+                     nir_intrinsic_bindless_resource_ir3)
+               return false;
+            break;
+         case nir_instr_type_jump:
+            if (nir_instr_as_jump(instr)->type != nir_jump_break)
+               return false;
+            continue;
+         default:
+            return false;
+         }
+         if (!gs_loop_local(nir_instr_def(instr), loop))
+            return false;
+      }
+   }
+   if (!found)
+      return false;
+
+   nir_cf_list update;
+   b->cursor = nir_cf_extract(&update, nir_before_instr(&seed->instr),
+                              nir_after_cf_node(&loop->cf_node));
+   nir_push_if(b, nir_ieq_imm(b, local_thread_id(b), 0));
+   b->cursor = nir_cf_reinsert(&update, b->cursor);
+   nir_pop_if(b, NULL);
+   return true;
+}
+
 static void
 lower_gs_writes_once(nir_function_impl *impl, nir_builder *b)
 {
@@ -1038,6 +1114,10 @@ lower_gs_writes_once(nir_function_impl *impl, nir_builder *b)
 
    for (unsigned i = 0; i < n; i++) {
       nir_intrinsic_instr *intr = list[i];
+      if (i + 1 < n && gs_guard_atomic_loop(b, intr, list[i + 1])) {
+         i++;
+         continue;
+      }
       bool has_def = nir_intrinsic_infos[intr->intrinsic].has_dest;
 
       b->cursor = nir_before_instr(&intr->instr);

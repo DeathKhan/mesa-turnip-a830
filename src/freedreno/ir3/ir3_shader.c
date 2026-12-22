@@ -629,6 +629,148 @@ needs_binning_variant(struct ir3_shader_variant *v)
    return false;
 }
 
+/* IR3_X_NOVEC_CS=2 keeps the scalar compile as the reference. Grouping ALU
+ * ops can fill delay slots in straight-line kernels, but often increases
+ * register pressure. Try once only for NOP-heavy code at full occupancy.
+ * Loops make static instruction and stall counts poor cost estimates.
+ */
+static bool
+try_vectorized_cs(struct ir3_shader_variant *v)
+{
+   if (v->type != MESA_SHADER_COMPUTE || v->x_spilled || !v->mergedregs ||
+       v->loops || v->info.instrs_count < 128 ||
+       v->info.nops_count <= v->info.instrs_count / 3 ||
+       v->info.max_waves != ir3_get_reg_independent_max_waves(v, v->info.double_threadsize))
+      return false;
+
+   const char *mode = getenv("IR3_X_NOVEC_CS");
+   return mode && atoi(mode) == 2;
+}
+
+static bool
+prefer_shorter_variant(const struct ir3_shader_variant *v,
+                     const struct ir3_shader_variant *t)
+{
+   return !t->x_spilled && !t->info.stp_count && !t->info.ldp_count &&
+          t->info.double_threadsize == v->info.double_threadsize &&
+          t->info.max_waves >= v->info.max_waves &&
+          t->info.preamble_instrs_count <= v->info.preamble_instrs_count &&
+          t->info.instrs_count < v->info.instrs_count &&
+          t->info.sstall + t->info.systall <= v->info.sstall + v->info.systall;
+}
+
+/* Texture aliases relax the allocator's consecutive-register constraint
+ * but can insert more instructions than a small vertex shader saves.
+ * Keep the original available through both compiles. The binning program
+ * shares its parent's constant allocation, so compare complete pairs.
+ */
+static struct ir3_shader_variant *
+try_plain_vertex_tex(struct ir3_shader *shader, struct ir3_shader_variant *v,
+                     bool write_disasm, void *mem_ctx)
+{
+   if (v->type != MESA_SHADER_VERTEX || !v->compiler->has_alias_tex ||
+       !ir3_x_vs_tex_layout_enabled() || (ir3_shader_debug & IR3_DBG_NOALIASTEX) ||
+       v->x_spilled || v->loops || !v->info.instrs_per_cat[5] ||
+       v->info.instrs_per_cat[5] > 4 || v->info.instrs_count > 256)
+      return v;
+
+   struct ir3_shader_variant *t = alloc_variant(shader, &v->key, NULL, mem_ctx);
+   if (!t)
+      return v;
+   t->x_plain_tex = true;
+   t->disasm_info.write_disasm = write_disasm;
+   if (v->binning) {
+      t->binning = alloc_variant(shader, &v->key, t, mem_ctx);
+      if (!t->binning)
+         goto reject;
+      t->binning->x_plain_tex = true;
+      t->binning->disasm_info.write_disasm = write_disasm;
+   }
+
+   ir3_const_state_mut(t)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+   if (!compile_variant(shader, t) || !prefer_shorter_variant(v, t))
+      goto reject;
+
+   if (t->binning) {
+      const struct ir3_shader_variant *a = v->binning, *b = t->binning;
+      if (!compile_variant(shader, t->binning) ||
+          b->x_spilled || b->info.stp_count || b->info.ldp_count ||
+          b->info.double_threadsize != a->info.double_threadsize ||
+          b->info.max_waves < a->info.max_waves ||
+          b->info.preamble_instrs_count > a->info.preamble_instrs_count ||
+          b->info.instrs_count > a->info.instrs_count ||
+          b->info.sstall + b->info.systall > a->info.sstall + a->info.systall)
+         goto reject;
+   }
+   if (v->disasm_info.nir) {
+      ralloc_steal(t, v->disasm_info.nir);
+      t->disasm_info.nir = v->disasm_info.nir;
+   }
+   ralloc_free(v);
+   return t;
+
+reject:
+   ralloc_free(t);
+   return v;
+}
+
+/* Large fragment programs sometimes lose latency hiding when ALU is
+ * moved next to its users. Try the same winning schedule without ALU
+ * sinking. Leave other stages and any concurrent compilations alone.
+ */
+static struct ir3_shader_variant *
+try_fragment_sink(struct ir3_shader *shader, struct ir3_shader_variant *v,
+                  bool write_disasm, void *mem_ctx)
+{
+   if (v->type != MESA_SHADER_FRAGMENT || !ir3_x_fs_sink_trial_enabled() ||
+       v->info.instrs_count < 1024 || v->x_spilled || v->info.stp_count ||
+       v->info.ldp_count || v->binning)
+      return v;
+
+   const char *sink = getenv("IR3_X_SINK_ALL");
+   if (!sink || atoi(sink) < 2)
+      return v;
+
+   struct ir3_shader_variant *t = alloc_variant(shader, &v->key, NULL, mem_ctx);
+   if (!t)
+      return v;
+   t->disasm_info.write_disasm = write_disasm;
+   t->x_keep_alu_fs = true;
+   t->x_sched_press = v->x_sched_press;
+   t->x_wave_remat = v->x_wave_remat;
+   t->x_no_ep_fs = v->x_no_ep_fs;
+   ir3_const_state_mut(t)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+   if (!compile_variant(shader, t))
+      goto reject;
+
+   /* As in the wave trial, rematerializing values can invoke the
+    * spiller without issuing private memory traffic. Judge the final
+    * program, including its scratch allocation, after spill lowering.
+    */
+   if (t->x_wave_remat && !t->info.stp_count && !t->info.ldp_count &&
+       !t->pvtmem_size)
+      t->x_spilled = false;
+   if (!prefer_shorter_variant(v, t) || t->pvtmem_size > v->pvtmem_size ||
+       t->info.early_preamble != v->info.early_preamble ||
+       t->info.sstall + t->info.systall >= v->info.sstall + v->info.systall)
+      goto reject;
+
+   if (getenv("IR3_X_FS_SINK_LOG"))
+      mesa_logi("ir3 fragment sink: %u -> %u instructions, %u -> %u estimated stalls",
+                v->info.instrs_count, t->info.instrs_count,
+                v->info.sstall + v->info.systall, t->info.sstall + t->info.systall);
+   if (v->disasm_info.nir) {
+      ralloc_steal(t, v->disasm_info.nir);
+      t->disasm_info.nir = v->disasm_info.nir;
+   }
+   ralloc_free(v);
+   return t;
+
+reject:
+   ralloc_free(t);
+   return v;
+}
+
 static struct ir3_shader_variant *
 create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
                bool write_disasm, void *mem_ctx)
@@ -677,6 +819,12 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
 
    struct ir3_const_state *const_state = ir3_const_state_mut(v);
    const_state->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+
+   static int wave_opt = -1;
+   if (wave_opt < 0) { const char *e = getenv("IR3_X_WAVE_OPT"); wave_opt = e ? atoi(e) : 0; }
+   if ((v->type == MESA_SHADER_FRAGMENT || v->type == MESA_SHADER_COMPUTE) &&
+       wave_opt > 0 && v->mergedregs && ir3_x_wave_nir_enabled())
+      v->wave_nir = rzalloc(v, struct ir3_wave_nir);
 
    if (!compile_variant(shader, v))
       goto fail;
@@ -736,12 +884,11 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    /* IR3_X_WAVE_OPT=1/2: zero-spill monotonic wave-occupancy optimization.
     * When register pressure alone caps max_waves below the hardware limit, try
     * pressure-aware scheduling (m1, m5) and zero-memory-spill constant
-    * rematerialization. Keep a retry ONLY if it strictly increases max_waves
-    * with STP==0 && LDP==0 and <=20% code growth.
+    * rematerialization. Mode 4 also considers a shorter no-spill schedule
+    * at the original occupancy if stalls and preamble cost do not increase.
+    * Preserve the existing spill and higher-occupancy decisions.
     */
    {
-      static int wave_opt = -1;
-      if (wave_opt < 0) { const char *e = getenv("IR3_X_WAVE_OPT"); wave_opt = e ? atoi(e) : 0; }
       if (wave_opt > 0 && (!v->x_spilled || (wave_opt >= 3 && v->info.stp_count <= 4)) && v->mergedregs && !v->binning &&
           (ir3_shader_compute(v) || v->type == MESA_SHADER_FRAGMENT)) {
          unsigned riw = ir3_get_reg_independent_max_waves(v, v->info.double_threadsize);
@@ -754,10 +901,16 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
                { 1, true  },
                { 2, true  },
             };
+            /* Each remat retry uses the same scheduler as an earlier trial.
+             * If RA could not change its register limit, compiling it again
+             * would reproduce the same result. Keep failures conservative. */
+            bool redundant[3] = {false};
             unsigned ntries = wave_opt >= 3 ? 4 : 3;
             for (unsigned ti = 0; ti < ntries; ti++) {
                if (best->info.max_waves >= riw)
                   break;
+               if (tries[ti].remat && redundant[tries[ti].sp] && !best->x_spilled)
+                  continue;
                struct ir3_shader_variant *t = alloc_variant(shader, key, NULL, mem_ctx);
                if (!t)
                   break;
@@ -772,12 +925,24 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
                   t->local_size_variable = v->local_size_variable;
                }
                ir3_const_state_mut(t)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
-               if (compile_variant(shader, t) &&
+               /* The original stays alive through the whole search. This
+                * pointer never crosses the no-CSE or preamble fallbacks.
+                */
+               t->wave_nir = v->wave_nir;
+               bool compiled = compile_variant(shader, t);
+               t->wave_nir = NULL;
+               if (compiled && !tries[ti].remat && !t->x_spilled)
+                  redundant[tries[ti].sp] = !t->x_wave_remat_possible;
+               bool improve_tie = compiled && wave_opt == 4 && !v->x_spilled &&
+                                  best->info.max_waves == v->info.max_waves;
+               if (compiled &&
                    t->info.stp_count == 0 && t->info.ldp_count == 0 &&
                    t->info.instrs_count * 10 <= orig_instrs * 12 &&
                    (best->x_spilled || t->info.max_waves > best->info.max_waves ||
-                    (t->info.max_waves == best->info.max_waves && best != v &&
-                     t->info.instrs_count < best->info.instrs_count))) {
+                    (t->info.max_waves == best->info.max_waves &&
+                     (improve_tie ? prefer_shorter_variant(best, t) &&
+                                    t->info.early_preamble == best->info.early_preamble :
+                                    best != v && t->info.instrs_count < best->info.instrs_count)))) {
                   if (best != v)
                      ralloc_free(best);
                   best = t;
@@ -794,9 +959,37 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
       }
    }
 
+   if (v->wave_nir) {
+      ralloc_free(v->wave_nir);
+      v->wave_nir = NULL;
+   }
+
+   if (try_vectorized_cs(v)) {
+      struct ir3_shader_variant *t = alloc_variant(shader, key, NULL, mem_ctx);
+      if (t) {
+         t->disasm_info.write_disasm = write_disasm;
+         t->x_try_vec_cs = true;
+         t->x_sched_press = v->x_sched_press;
+         t->x_wave_remat = v->x_wave_remat;
+         t->cs.force_linear_dispatch = v->cs.force_linear_dispatch;
+         t->cs.round_robin_mode = v->cs.round_robin_mode;
+         memcpy(t->local_size, v->local_size, sizeof(t->local_size));
+         t->local_size_variable = v->local_size_variable;
+         ir3_const_state_mut(t)->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+         if (compile_variant(shader, t) && prefer_shorter_variant(v, t)) {
+            ralloc_free(v);
+            v = t;
+         } else {
+            ralloc_free(t);
+         }
+      }
+   }
+
    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))
       goto fail;
 
+   v = try_plain_vertex_tex(shader, v, write_disasm, mem_ctx);
+   v = try_fragment_sink(shader, v, write_disasm, mem_ctx);
    ir3_disk_cache_store(shader, v);
 
    return v;
