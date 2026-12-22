@@ -127,8 +127,7 @@ schedule(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
    if (is_meta(instr) && (instr->opc != OPC_META_TEX_PREFETCH))
       return;
 
-   static int s_xps_dec = -1;
-   if (s_xps_dec < 0) { const char *e = getenv("IR3_X_POSTSCHED"); s_xps_dec = e ? atoi(e) : 1; }
+   const int s_xps_dec = 1;
    unsigned elapsed = s_xps_dec >= 1 ? (1u + n->delay) : 1u;
 
    if (is_ss_producer(instr)) {
@@ -328,8 +327,7 @@ choose_instr(struct ir3_postsched_ctx *ctx)
     * first (so a short (ss) or non-ALU wait unlocks work to hide a 60-cycle (sy)
     * texture stall instead of immediately stalling on (sy)), breaking ties by max_delay.
     */
-   static int s_xps_fb = -1;
-   if (s_xps_fb < 0) { const char *e = getenv("IR3_X_POSTSCHED"); s_xps_fb = e ? atoi(e) : 1; }
+   const int s_xps_fb = 1;
    if (s_xps_fb >= 1) {
       unsigned best_d = UINT_MAX;
       foreach_sched_node (n, &ctx->dag->heads) {

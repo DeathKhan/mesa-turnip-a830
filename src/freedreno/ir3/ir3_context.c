@@ -90,8 +90,7 @@ grok_lower_divergent_implicit_lod(nir_shader *s)
 
    nir_divergence_analysis(s);
    bool any = false;
-   static int divlod_dedup = -1;
-   if (divlod_dedup < 0) { const char *e = getenv("IR3_X_DIVLOD_DEDUP"); divlod_dedup = e ? atoi(e) : 2; }
+   const int divlod_dedup = 2;
    nir_foreach_function_impl (impl, s) {
       bool progress = false;
       nir_metadata_require(impl, nir_metadata_dominance);
@@ -452,10 +451,7 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
     * different points into one vector at the earliest of them (kernel 819c33c90234fcb6: 42 booleans of one vectorized iand made 20+ blocks
     * before their uses), and assembling and splitting the vectors cost moves: offline over 842 kernels, instructions -3.7% in the 223 that
     * spill (memory spill instructions -19%) and -0.9% in the rest, where 491 kernels gain waves (8 or 6 -> 10) */
-   static int x_novec_cs = -1, x_novec_fs = -1, x_sink_all = -1;
-   if (x_novec_cs < 0) { const char *e = getenv("IR3_X_NOVEC_CS"); x_novec_cs = e ? (atoi(e) > 0) : 1; }
-   if (x_novec_fs < 0) { const char *e = getenv("IR3_X_NOVEC_FS"); x_novec_fs = e ? (atoi(e) > 0) : 1; }
-   if (x_sink_all < 0) { const char *e = getenv("IR3_X_SINK_ALL"); x_sink_all = e ? atoi(e) : 2; }
+   const int x_novec_cs = 1, x_novec_fs = 1, x_sink_all = 2;
    if (x_sink_all > 0) {
       nir_move_options opts = nir_move_const_undef | nir_move_copies | nir_move_load_ubo | nir_move_comparisons;
       if (x_sink_all >= 2 && !(so->type == MESA_SHADER_FRAGMENT && so->x_keep_alu_fs))

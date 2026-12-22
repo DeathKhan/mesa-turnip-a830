@@ -743,11 +743,7 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
       if (!check_instr(ctx, notes, n->instr))
          continue;
 
-      static int s_ready_prio = -1;
-      if (s_ready_prio < 0) {
-         const char *v = getenv("IR3_X_SCHED_READY_PRIO");
-         s_ready_prio = v ? (atoi(v) > 0 ? atoi(v) : 0) : 1;
-      }
+      const int s_ready_prio = 1;
       enum choose_instr_dec_rank rank;
       if (s_ready_prio >= 1) {
          /* On Adreno 830 (alu_to_alu=3), prioritize ready (d==0) neutral instrs
@@ -956,11 +952,7 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
       return chosen->instr;
 
    {
-      static int s_fs_sam_hoist = -1;
-      if (s_fs_sam_hoist < 0) {
-         const char *hv = getenv("IR3_X_FS_SAM_HOIST");
-         s_fs_sam_hoist = hv ? (atoi(hv) > 0 ? atoi(hv) : 0) : 1;
-      }
+      const int s_fs_sam_hoist = 1;
       if (s_fs_sam_hoist >= 1 &&
           ctx->block->shader->type == MESA_SHADER_FRAGMENT &&
           !ctx->block->in_early_preamble &&
@@ -992,11 +984,7 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
       return chosen->instr;
 
    {
-      static int s_sam_cluster = -1;
-      if (s_sam_cluster < 0) {
-         const char *v = getenv("IR3_X_SAM_CLUSTER");
-         s_sam_cluster = v ? (atoi(v) > 0 ? atoi(v) : 0) : 3;
-      }
+      const int s_sam_cluster = 3;
       bool stage_ok = (s_sam_cluster == 1 || s_sam_cluster == 2) ||
          ((s_sam_cluster == 3 || s_sam_cluster == 4) && ctx->block->shader->type == MESA_SHADER_FRAGMENT);
       if (s_sam_cluster >= 1 && stage_ok &&

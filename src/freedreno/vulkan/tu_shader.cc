@@ -1701,23 +1701,19 @@ tu_spirv_to_nir(struct tu_device *dev,
    if (key->lower_view_index_to_device_index)
       NIR_PASS(_, nir, nir_lower_view_index_to_device_index);
 
-   static int x_fast_nan = -1;
-   if (x_fast_nan < 0) { const char *e = getenv("IR3_X_FAST_NAN"); x_fast_nan = e ? atoi(e) : 1; }
+   const int x_fast_nan = 1;
    if (x_fast_nan > 0)
       NIR_PASS(_, nir, tu_nir_elide_tex_nan_guards);
 
-   static int x_3d_lod0 = -1;
-   if (x_3d_lod0 < 0) { const char *e = getenv("IR3_X_3D_LOD0"); x_3d_lod0 = e ? (atoi(e) > 0) : 1; }
+   const int x_3d_lod0 = 1;
    if (x_3d_lod0)
       NIR_PASS(_, nir, tu_nir_3d_implicit_to_lod0);
 
    struct ir3_optimize_options optimize_options = {};
    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
 
-   static int x_subwarp_red = -1;
-   if (x_subwarp_red < 0) { const char *e = getenv("IR3_X_SUBWARP_REDUCE"); x_subwarp_red = e ? atoi(e) : 1; }
-   static int x_subwarp_shfl = -1;
-   if (x_subwarp_shfl < 0) { const char *e = getenv("IR3_X_SUBWARP_SHFL"); x_subwarp_shfl = e ? atoi(e) : 1; }
+   const int x_subwarp_red = 1;
+   const int x_subwarp_shfl = 1;
    bool x_opt_prog = false;
    if (x_subwarp_red > 0)
       NIR_PASS(x_opt_prog, nir, tu_nir_opt_subwarp_reduce);
@@ -5608,8 +5604,7 @@ tu_shader_create(struct tu_device *dev,
    ir3_finalize_nir(dev->compiler, &nir_options, nir);
 
    {
-      static int x_cubemap_fuse = -1;
-      if (x_cubemap_fuse < 0) { const char *e = getenv("IR3_X_CUBEMAP_FUSE"); x_cubemap_fuse = e ? atoi(e) : 1; }
+      const int x_cubemap_fuse = 1;
       if (x_cubemap_fuse > 0)
          NIR_PASS(_, nir, tu_nir_opt_cubemap_loop, dev->compiler);
    }
@@ -5708,8 +5703,7 @@ tu_shader_create(struct tu_device *dev,
          ir3_x_nocse_set(true);
          ir3_finalize_nir(dev->compiler, &nir_options, x_nocse_nir);
          {
-            static int x_cubemap_fuse = -1;
-            if (x_cubemap_fuse < 0) { const char *e = getenv("IR3_X_CUBEMAP_FUSE"); x_cubemap_fuse = e ? atoi(e) : 1; }
+            const int x_cubemap_fuse = 1;
             if (x_cubemap_fuse > 0)
                NIR_PASS(_, x_nocse_nir, tu_nir_opt_cubemap_loop, dev->compiler);
          }

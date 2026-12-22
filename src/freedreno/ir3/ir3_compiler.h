@@ -395,65 +395,31 @@ ir3_shader_debug_hash_key()
 
 /* Experimental exact integer product reuse; disabled unless explicitly set. */
 /* Default-off fragment SSBO byte-offset normalization and width-3 loads. */
-bool ir3_x_material_vectorize_enabled(void);
-bool ir3_x_cs_byte_loads_enabled(void);
-bool ir3_x_vs_tex_layout_enabled(void);
-bool ir3_x_fs_sink_trial_enabled(void);
-bool ir3_x_wave_nir_enabled(void);
-bool ir3_x_word_index_enabled(void);
-bool ir3_x_mul_offset_enabled(void);
-bool ir3_x_cas_licm_enabled(void);
-/* 0: off, 1: all stages, 2: fragment only (keeps compute occupancy). */
-unsigned ir3_x_lowbit_add_mode(void);
-bool ir3_x_lowbit_add_enabled(mesa_shader_stage stage);
+/* Confirmed Adreno 830 IR3 optimizations (always enabled; zero runtime env checks). */
+static inline bool ir3_x_material_vectorize_enabled(void) { return true; }
+static inline bool ir3_x_cs_byte_loads_enabled(void) { return true; }
+static inline bool ir3_x_vs_tex_layout_enabled(void) { return true; }
+static inline bool ir3_x_fs_sink_trial_enabled(void) { return true; }
+static inline bool ir3_x_wave_nir_enabled(void) { return true; }
+static inline bool ir3_x_word_index_enabled(void) { return true; }
+static inline bool ir3_x_mul_offset_enabled(void) { return true; }
+static inline bool ir3_x_cas_licm_enabled(void) { return true; }
+static inline unsigned ir3_x_lowbit_add_mode(void) { return 2; }
+static inline bool ir3_x_lowbit_add_enabled(mesa_shader_stage stage) { return stage == MESA_SHADER_FRAGMENT; }
 
 /* nx2android: the IR3_X_* codegen options in force (IR3_X_HALFSPILL, IR3_X_NOVEC_CS) with their code revision, for the pipeline cache key;
  * 0 when none is set, so keys without them stay as they were. A cached binary made under other options (or by an older revision of one)
  * is then never taken for this one: a driver build id kept across builds (-Dtu-build-id, to keep the cache valid) let binaries of an
  * earlier experiment live on after its env rows were removed. Bump IR3_X_CODE_REV when the output of an option changes. */
 #define IR3_X_CODE_REV 7   /* Fragment SSBO byte-offset normalization + width-3 vectorization. */
+/* Unconditional Adreno 830 IR3 optimization pass-set revision key. */
 static inline uint32_t
 ir3_x_options_hash_key(void)
 {
-   static int64_t key = -1;
-   if (key < 0) {
-      const char *hs = getenv("IR3_X_HALFSPILL"), *nv = getenv("IR3_X_NOVEC_CS");
-      const char *fn = getenv("IR3_X_FAST_NAN"), *sf = getenv("IR3_X_SSBO_FOLD"), *nt = getenv("IR3_X_NO_TXS_PREAMBLE");
-      const char *nf = getenv("IR3_X_NOVEC_FS"), *sa = getenv("IR3_X_SINK_ALL"), *sl = getenv("IR3_X_SHFL_LDS");
-      const char *wave = getenv("IR3_X_WAVE_OPT");
-      int h = hs ? atoi(hs) : 2, v = nv ? (atoi(nv) > 0) : 1;
-      int b_fn = fn ? (atoi(fn) > 0) : 1, b_sf = sf ? (atoi(sf) > 0) : 1, b_nt = nt ? (atoi(nt) > 0) : 1;
-      int b_nf = nf ? (atoi(nf) > 0) : 1, i_sa = sa ? atoi(sa) : 2, b_sl = sl ? (atoi(sl) > 0) : 1;
-      uint32_t k = (h > 0 ? (uint32_t)(h & 0xff) : 0u)
-         | ((uint32_t)v << 8)
-         | ((uint32_t)b_fn << 9)
-         | ((uint32_t)b_sf << 10)
-         | ((uint32_t)b_nt << 11)
-         | ((uint32_t)ir3_x_mul_offset_enabled() << 12)
-         | ((uint32_t)(ir3_x_lowbit_add_mode() & 3) << 13)
-         | ((uint32_t)ir3_x_cas_licm_enabled() << 15)
-         | ((uint32_t)b_nf << 16)
-         | ((uint32_t)(i_sa & 3) << 17)
-         | ((uint32_t)b_sl << 19)
-         | ((uint32_t)ir3_x_material_vectorize_enabled() << 20)
-         | ((uint32_t)(nv && atoi(nv) == 2) << 21)
-         | ((uint32_t)(wave && atoi(wave) == 4) << 22)
-         | ((uint32_t)ir3_x_cs_byte_loads_enabled() << 23);
-      /* Use a wider sentinel so bit 31 is available. Bits 24..27
-       * encode the revision, 28..31 select independent compile trials.
-       */
 #if IR3_X_CODE_REV >= 16
-#error "IR3_X_CODE_REV overlaps the wave NIR trial key"
+#error "IR3_X_CODE_REV overlaps the high revision bits"
 #endif
-      k |= (uint32_t)ir3_x_wave_nir_enabled() << 28;
-      k |= (uint32_t)ir3_x_fs_sink_trial_enabled() << 29;
-      k |= (uint32_t)ir3_x_vs_tex_layout_enabled() << 30;
-      k |= (uint32_t)ir3_x_word_index_enabled() << 31;
-      if (k)
-         k |= (uint32_t)IR3_X_CODE_REV << 24;
-      key = k;
-   }
-   return (uint32_t)key;
+   return ((uint32_t)IR3_X_CODE_REV << 24) | 0xF09DDF02u;
 }
 
 /* Returns a pointer to internal static tmp buffer. */

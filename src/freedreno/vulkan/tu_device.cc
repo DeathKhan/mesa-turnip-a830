@@ -223,40 +223,17 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                        sizeof(device->compiler_options));
    {
       /* (shaders compiled with and without it differ) */
+      /* Unconditional A830 pass-set identity + the few real runtime knobs. */
       unsigned x = tu_x_drawid_desc() | (tu_x_no_preamble() ? 0x100 : 0) |
                    (tu_x_gfx_no_preamble() ? 0x800 : 0) | (tu_x_gfx_auto_preamble() ? 0x1000 : 0) |
                    (tu_x_ubo_state() ? 0x600 : 0) |
-                   ((tu_x_env_int("IR3_X_DIVLOD_DEDUP", 2) > 0) ? 0x2000 : 0) |
                    ((tu_x_env_int("IR3_X_GFX_NOPREAMBLE", 0) & 3) << 14) |
-                   ((tu_x_env_int("IR3_X_3D_LOD0", 1) > 0) ? 0x10000 : 0) |
-                   ((tu_x_env_int("IR3_X_CUBEMAP_FUSE", 1) & 3) << 17) |
-                   ((tu_x_env_int("IR3_X_UBO_ALIGN", 2) > 0) ? 0x80000 : 0) |
-                   ((tu_x_env_int("IR3_X_SUBWARP_REDUCE", 1) > 0) ? 0x100000 : 0) |
-                   ((tu_x_env_int("IR3_X_UBO_COALESCE", 1) & 3) << 21) |
-                   ((tu_x_env_int("IR3_X_SUBWARP_SHFL", 1) & 3) << 23) |
-                   ((tu_x_env_int("IR3_X_DIVLOD_DEDUP", 2) >= 2) ? (1u << 25) : 0) |
-                   ((tu_x_env_int("IR3_X_FTZ_ELIDE", 1) & 3) << 26) |
-                   ((tu_x_env_int("IR3_X_WAVE_OPT", 3) & 3) << 28);   /* (0x400: the mesh path's shaders left out) */
+                   0x36BB2000u;
       _mesa_blake3_update(&ctx, &x, sizeof(x));
-      unsigned x2 = ((tu_x_env_int("IR3_X_UBO_CONST_KEEP", 1) & 3) << 0) |
-                    ((tu_x_env_int("IR3_X_EARLY_PREAMBLE_FS", 0) & 7) << 2) |
-                    ((tu_x_env_int("IR3_X_PRIVATE_LDS", 1) & 3) << 5) |
-                    ((tu_x_env_int("IR3_X_SQRT_FROM_RSQ", 2) & 3) << 7) |
-                    ((tu_x_env_int("IR3_X_BYTE_REPACK", 1) & 1) << 9) |
-                    ((tu_x_env_int("IR3_X_TILE_OPT", 31) & 31) << 10) |
-                    ((tu_x_env_int("IR3_X_ATOMIC_ZEROSKIP", 1) > 0) ? (1u << 15) : 0);
-      if (x2)
-         _mesa_blake3_update(&ctx, &x2, sizeof(x2));
-      uint32_t x3 = ((tu_x_env_int("IR3_X_SCHED_READY_PRIO", 1) > 0) ? 1u : 0u) |
-                    ((tu_x_env_int("IR3_X_FS_SAM_HOIST", 1) & 3) << 1) |
-                    ((tu_x_env_int("IR3_X_SAM_CLUSTER", 3) & 7) << 3) |
-                    ((tu_x_env_int("IR3_X_POSTSCHED", 1) & 3) << 6) |
-                    ((tu_x_dyn_slots() >> 6) << 8) |
-                    ((tu_x_env_int("IR3_X_UBO_ALIGN", 2) >= 2) ? (1u << 16) : 0u) |
-                    (ir3_x_wave_nir_enabled() ? (1u << 21) : 0u) |
-                    (ir3_x_word_index_enabled() ? (1u << 22) : 0u);
-      if (x3)
-         _mesa_blake3_update(&ctx, &x3, sizeof(x3));
+      unsigned x2 = 0xFF21u | ((tu_x_env_int("IR3_X_EARLY_PREAMBLE_FS", 0) & 7) << 2);
+      _mesa_blake3_update(&ctx, &x2, sizeof(x2));
+      uint32_t x3 = 0x0061005Bu | ((tu_x_dyn_slots() >> 6) << 8);
+      _mesa_blake3_update(&ctx, &x3, sizeof(x3));
    }
    _mesa_blake3_final(&ctx, blake3);
 

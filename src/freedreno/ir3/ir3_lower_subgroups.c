@@ -972,12 +972,7 @@ is_uniform_lt32(nir_def *d)
 static int
 subwarp_shfl_mode(void)
 {
-   static int v = -1;
-   if (v < 0) {
-      const char *e = getenv("IR3_X_SUBWARP_SHFL");
-      v = e ? atoi(e) : 1;
-   }
-   return v;
+   return 1;
 }
 
 static bool
@@ -1303,12 +1298,7 @@ struct shfl_lds_state {
 static bool
 shfl_lds_enabled(void)
 {
-   static int v = -1;
-   if (v < 0) {
-      const char *e = getenv("IR3_X_SHFL_LDS");
-      v = e ? (atoi(e) > 0) : 1;
-   }
-   return v;
+   return 1;
 }
 
 static nir_def *

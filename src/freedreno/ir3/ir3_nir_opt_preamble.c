@@ -312,11 +312,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
    if (x_ep_fs > 0 && v->type == MESA_SHADER_FRAGMENT && !v->x_no_ep_fs)
       options.early_preamble_only = true;
 
-   static int no_txs = -1;
-   if (no_txs < 0) {
-      const char *e = getenv("IR3_X_NO_TXS_PREAMBLE");
-      no_txs = e ? (atoi(e) > 0) : 1;
-   }
+   const int no_txs = 1;
    if (no_txs) {
       bool has_txs = false;
       nir_foreach_function_impl (impl, nir) {
