@@ -1160,7 +1160,7 @@ ir3_x_tile_opt_bits(void)
    static int s_v134_tile = -1;
    if (s_v134_tile < 0) {
       const char *v = getenv("IR3_X_TILE_OPT");
-      s_v134_tile = (v && v[0]) ? atoi(v) : 0;
+      s_v134_tile = (v && v[0]) ? atoi(v) : 31;
    }
    return (unsigned)(s_v134_tile > 0 ? s_v134_tile : 0);
 }
@@ -2335,7 +2335,7 @@ ir3_x_atomic_zeroskip_mode(void)
    static int s = -1;
    if (s < 0) {
       const char *v = getenv("IR3_X_ATOMIC_ZEROSKIP");
-      s = (v && atoi(v) > 0) ? 1 : 0;
+      s = v ? (atoi(v) > 0 ? 1 : 0) : 1;
    }
    return s;
 }
@@ -2528,7 +2528,7 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
     */
    {
       static int x_ubo_align_pre = -1;
-      if (x_ubo_align_pre < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align_pre = e ? atoi(e) : 0; }
+      if (x_ubo_align_pre < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align_pre = e ? atoi(e) : 2; }
       if (x_ubo_align_pre > 0 && OPT(s, ir3_nir_opt_ubo_align)) {
          OPT(s, nir_opt_algebraic);
          OPT(s, nir_opt_constant_folding);
@@ -2539,7 +2539,7 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
 
    {
       static int x_private_lds = -1;
-      if (x_private_lds < 0) { const char *e = getenv("IR3_X_PRIVATE_LDS"); x_private_lds = e ? atoi(e) : 0; }
+      if (x_private_lds < 0) { const char *e = getenv("IR3_X_PRIVATE_LDS"); x_private_lds = e ? atoi(e) : 1; }
       if (x_private_lds > 0 && OPT(s, ir3_nir_opt_private_lds, x_private_lds)) {
          OPT(s, nir_lower_vars_to_ssa);
          OPT(s, nir_opt_copy_prop);
@@ -2926,7 +2926,7 @@ ir3_nir_reassoc_isub(nir_shader *s)
    static int en = -1;
    if (en < 0) {
       const char *e = getenv("IR3_X_SSBO_FOLD");
-      en = e && atoi(e) > 0;
+      en = e ? (atoi(e) > 0) : 1;
    }
    if (!en)
       return false;
@@ -3500,7 +3500,7 @@ ir3_eval_known_bits(nir_def *def, unsigned comp, unsigned depth)
    }
    if (instr->type == nir_instr_type_phi && comp == 0) {
       static int x_ubo_coal_kb = -1;
-      if (x_ubo_coal_kb < 0) { const char *e = getenv("IR3_X_UBO_COALESCE"); x_ubo_coal_kb = e ? atoi(e) : 0; }
+      if (x_ubo_coal_kb < 0) { const char *e = getenv("IR3_X_UBO_COALESCE"); x_ubo_coal_kb = e ? atoi(e) : 1; }
       if (x_ubo_coal_kb > 0) {
          nir_phi_instr *phi = nir_instr_as_phi(instr);
          uint32_t common_mask = ~0u, common_val = 0u;
@@ -3663,7 +3663,7 @@ static bool
 ir3_nir_opt_ubo_align(nir_shader *s)
 {
    static int x_ubo_align_mode = -1;
-   if (x_ubo_align_mode < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align_mode = e ? atoi(e) : 0; }
+   if (x_ubo_align_mode < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align_mode = e ? atoi(e) : 2; }
    bool progress = false;
    nir_foreach_function_impl(impl, s) {
       nir_builder b = nir_builder_create(impl);
@@ -5155,7 +5155,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
     * only where it hoists enough work. The binning variant follows its main variant, whose constant layout it shares.
     */
    static int x_ubo_const_keep = -1;
-   if (x_ubo_const_keep < 0) { const char *e = getenv("IR3_X_UBO_CONST_KEEP"); x_ubo_const_keep = e ? atoi(e) : 0; }
+   if (x_ubo_const_keep < 0) { const char *e = getenv("IR3_X_UBO_CONST_KEEP"); x_ubo_const_keep = e ? atoi(e) : 1; }
    static int x_gfx_nopre_pre = -1;
    if (x_gfx_nopre_pre < 0) { const char *e = getenv("IR3_X_GFX_NOPREAMBLE"); x_gfx_nopre_pre = e ? atoi(e) : 0; }
    const bool x_keep_ubo_const = x_ubo_const_keep > 0 &&
@@ -5179,22 +5179,22 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
    }
 
    static int x_ftz_elide = -1;
-   if (x_ftz_elide < 0) { const char *e = getenv("IR3_X_FTZ_ELIDE"); x_ftz_elide = e ? atoi(e) : 0; }
+   if (x_ftz_elide < 0) { const char *e = getenv("IR3_X_FTZ_ELIDE"); x_ftz_elide = e ? atoi(e) : 1; }
    if (x_ftz_elide > 0 && OPT(s, ir3_nir_elide_ftz_guards, x_ftz_elide))
       ir3_optimize_loop(so->compiler, &optimize_options, s);
 
    static int x_byte_repack = -1;
-   if (x_byte_repack < 0) { const char *e = getenv("IR3_X_BYTE_REPACK"); x_byte_repack = e ? atoi(e) : 0; }
+   if (x_byte_repack < 0) { const char *e = getenv("IR3_X_BYTE_REPACK"); x_byte_repack = e ? atoi(e) : 1; }
    if (x_byte_repack > 0 && OPT(s, ir3_nir_opt_byte_repack))
       ir3_optimize_loop(so->compiler, &optimize_options, s);
 
    static int x_sqrt_from_rsq = -1;
-   if (x_sqrt_from_rsq < 0) { const char *e = getenv("IR3_X_SQRT_FROM_RSQ"); x_sqrt_from_rsq = e ? atoi(e) : 0; }
+   if (x_sqrt_from_rsq < 0) { const char *e = getenv("IR3_X_SQRT_FROM_RSQ"); x_sqrt_from_rsq = e ? atoi(e) : 2; }
    if (x_sqrt_from_rsq > 0 && OPT(s, ir3_nir_opt_sqrt_from_rsq, x_sqrt_from_rsq))
       ir3_optimize_loop(so->compiler, &optimize_options, s);
 
    static int x_shfl_cse = -1;
-   if (x_shfl_cse < 0) { const char *e = getenv("IR3_X_SUBWARP_SHFL"); x_shfl_cse = e ? atoi(e) : 0; }
+   if (x_shfl_cse < 0) { const char *e = getenv("IR3_X_SUBWARP_SHFL"); x_shfl_cse = e ? atoi(e) : 1; }
    if (x_shfl_cse > 0) {
       for (int it = 0; it < 2; it++) {
          if (!OPT(s, ir3_nir_cse_shfl_uniform))
@@ -5248,7 +5248,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
     * be left as load_ubo
     */
    static int x_ubo_align = -1;
-   if (x_ubo_align < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align = e ? atoi(e) : 0; }
+   if (x_ubo_align < 0) { const char *e = getenv("IR3_X_UBO_ALIGN"); x_ubo_align = e ? atoi(e) : 2; }
    if (x_ubo_align > 0)
       progress |= OPT(s, ir3_nir_opt_ubo_align);
    if (so->compiler->gen >= 6)
@@ -5266,7 +5266,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
       ir3_optimize_loop(so->compiler, &optimize_options, s);
 
    static int x_ubo_coal = -1;
-   if (x_ubo_coal < 0) { const char *e = getenv("IR3_X_UBO_COALESCE"); x_ubo_coal = e ? atoi(e) : 0; }
+   if (x_ubo_coal < 0) { const char *e = getenv("IR3_X_UBO_COALESCE"); x_ubo_coal = e ? atoi(e) : 1; }
    if (x_ubo_coal > 0) {
       for (int it = 0; it < 2; it++) {
          if (!OPT(s, ir3_nir_coalesce_ubo_vec4, x_ubo_coal))

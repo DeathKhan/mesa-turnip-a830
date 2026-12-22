@@ -15,7 +15,7 @@
 #include "ir3_nir.h"
 
 /* One canonical startup value controls both codegen and cache identity. */
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_material_vectorize, "IR3_X_MATERIAL_VECTORIZE", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_material_vectorize, "IR3_X_MATERIAL_VECTORIZE", true)
 
 bool
 ir3_x_material_vectorize_enabled(void)
@@ -23,7 +23,7 @@ ir3_x_material_vectorize_enabled(void)
    return debug_get_option_ir3_x_material_vectorize();
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_word_index, "IR3_X_WORD_INDEX", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_word_index, "IR3_X_WORD_INDEX", true)
 
 bool
 ir3_x_word_index_enabled(void)
@@ -31,7 +31,7 @@ ir3_x_word_index_enabled(void)
    return debug_get_option_ir3_x_word_index();
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_wave_nir, "IR3_X_WAVE_NIR", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_wave_nir, "IR3_X_WAVE_NIR", true)
 
 bool
 ir3_x_wave_nir_enabled(void)
@@ -39,7 +39,7 @@ ir3_x_wave_nir_enabled(void)
    return debug_get_option_ir3_x_wave_nir();
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_fs_sink_trial, "IR3_X_FS_SINK_TRIAL", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_fs_sink_trial, "IR3_X_FS_SINK_TRIAL", true)
 
 bool
 ir3_x_fs_sink_trial_enabled(void)
@@ -47,7 +47,7 @@ ir3_x_fs_sink_trial_enabled(void)
    return debug_get_option_ir3_x_fs_sink_trial();
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_vs_tex_layout, "IR3_X_VS_TEX_LAYOUT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_vs_tex_layout, "IR3_X_VS_TEX_LAYOUT", true)
 
 bool
 ir3_x_vs_tex_layout_enabled(void)
@@ -55,7 +55,7 @@ ir3_x_vs_tex_layout_enabled(void)
    return debug_get_option_ir3_x_vs_tex_layout();
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_cs_byte_loads, "IR3_X_CS_BYTE_LOADS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_cs_byte_loads, "IR3_X_CS_BYTE_LOADS", true)
 
 bool
 ir3_x_cs_byte_loads_enabled(void)
@@ -63,7 +63,7 @@ ir3_x_cs_byte_loads_enabled(void)
    return debug_get_option_ir3_x_cs_byte_loads();
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_cas_licm, "IR3_X_CAS_LICM", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_cas_licm, "IR3_X_CAS_LICM", true)
 
 bool
 ir3_x_cas_licm_enabled(void)
@@ -71,7 +71,7 @@ ir3_x_cas_licm_enabled(void)
    return debug_get_option_ir3_x_cas_licm();
 }
 
-DEBUG_GET_ONCE_NUM_OPTION(ir3_x_lowbit_add, "IR3_X_LOWBIT_ADD", 0)
+DEBUG_GET_ONCE_NUM_OPTION(ir3_x_lowbit_add, "IR3_X_LOWBIT_ADD", 2)
 
 unsigned
 ir3_x_lowbit_add_mode(void)
@@ -87,7 +87,7 @@ ir3_x_lowbit_add_enabled(mesa_shader_stage stage)
    return mode == 1 || (mode == 2 && stage == MESA_SHADER_FRAGMENT);
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_mul_offset, "IR3_X_MUL_OFFSET", false)
+DEBUG_GET_ONCE_BOOL_OPTION(ir3_x_mul_offset, "IR3_X_MUL_OFFSET", true)
 
 bool
 ir3_x_mul_offset_enabled(void)

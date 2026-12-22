@@ -1042,7 +1042,7 @@ tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    static int s_sysmem_lean = -1;
    if (s_sysmem_lean < 0) {
       const char *e = getenv("TU_X_SYSMEM_LEAN");
-      s_sysmem_lean = (e && atoi(e) > 0) ? 1 : 0;
+      s_sysmem_lean = e ? (atoi(e) > 0 ? 1 : 0) : 1;
    }
    if (s_sysmem_lean && (!cmd->device->use_lrz || TU_DEBUG(NOLRZ) || !cmd->state.lrz.image_view))
       return;

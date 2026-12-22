@@ -3527,7 +3527,7 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    static int s_sysmem_lean_cb = -1;
    if (s_sysmem_lean_cb < 0) {
       const char *e = getenv("TU_X_SYSMEM_LEAN");
-      s_sysmem_lean_cb = (e && atoi(e) > 0) ? 1 : 0;
+      s_sysmem_lean_cb = e ? (atoi(e) > 0 ? 1 : 0) : 1;
    }
    if (CHIP >= A7XX && !(s_sysmem_lean_cb && (!cmd->device->use_lrz || TU_DEBUG(NOLRZ)))) {
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
@@ -11879,7 +11879,7 @@ tu_x_ubo_state(void)
    static int on = -1;
    if (on < 0) {
       const char *e = getenv("TU_X_UBO_STATE");
-      on = e && atoi(e);
+      on = e ? atoi(e) : 1;
    }
    return on;
 }

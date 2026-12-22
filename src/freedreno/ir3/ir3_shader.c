@@ -728,7 +728,7 @@ try_fragment_sink(struct ir3_shader *shader, struct ir3_shader_variant *v,
       return v;
 
    const char *sink = getenv("IR3_X_SINK_ALL");
-   if (!sink || atoi(sink) < 2)
+   if (sink && atoi(sink) < 2)
       return v;
 
    struct ir3_shader_variant *t = alloc_variant(shader, &v->key, NULL, mem_ctx);
@@ -821,7 +821,7 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    const_state->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
 
    static int wave_opt = -1;
-   if (wave_opt < 0) { const char *e = getenv("IR3_X_WAVE_OPT"); wave_opt = e ? atoi(e) : 0; }
+   if (wave_opt < 0) { const char *e = getenv("IR3_X_WAVE_OPT"); wave_opt = e ? atoi(e) : 3; }
    if ((v->type == MESA_SHADER_FRAGMENT || v->type == MESA_SHADER_COMPUTE) &&
        wave_opt > 0 && v->mergedregs && ir3_x_wave_nir_enabled())
       v->wave_nir = rzalloc(v, struct ir3_wave_nir);
@@ -833,7 +833,7 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
     * ir3_lower_spill.c); kept only if nothing is left in private memory */
    {
       static int hs = -1;
-      if (hs < 0) { const char *e = getenv("IR3_X_HALFSPILL"); hs = e ? atoi(e) : 0; }   /* 1: kept when nothing is left in memory; 2: also when at least 30% fewer spill instructions are */
+      if (hs < 0) { const char *e = getenv("IR3_X_HALFSPILL"); hs = e ? atoi(e) : 2; }   /* 1: kept when nothing is left in memory; 2: also when at least 30% fewer spill instructions are */
       if (hs > 0 && v->x_spilled && v->mergedregs && ir3_shader_compute(v) && !v->binning) {
          struct ir3_shader_variant *t = alloc_variant(shader, key, NULL, mem_ctx);
          if (t) {

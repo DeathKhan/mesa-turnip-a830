@@ -421,9 +421,9 @@ ir3_x_options_hash_key(void)
       const char *fn = getenv("IR3_X_FAST_NAN"), *sf = getenv("IR3_X_SSBO_FOLD"), *nt = getenv("IR3_X_NO_TXS_PREAMBLE");
       const char *nf = getenv("IR3_X_NOVEC_FS"), *sa = getenv("IR3_X_SINK_ALL"), *sl = getenv("IR3_X_SHFL_LDS");
       const char *wave = getenv("IR3_X_WAVE_OPT");
-      int h = hs ? atoi(hs) : 0, v = nv && atoi(nv) > 0;
-      int b_fn = fn && atoi(fn) > 0, b_sf = sf && atoi(sf) > 0, b_nt = nt && atoi(nt) > 0;
-      int b_nf = nf && atoi(nf) > 0, i_sa = sa ? atoi(sa) : 0, b_sl = sl && atoi(sl) > 0;
+      int h = hs ? atoi(hs) : 2, v = nv ? (atoi(nv) > 0) : 1;
+      int b_fn = fn ? (atoi(fn) > 0) : 1, b_sf = sf ? (atoi(sf) > 0) : 1, b_nt = nt ? (atoi(nt) > 0) : 1;
+      int b_nf = nf ? (atoi(nf) > 0) : 1, i_sa = sa ? atoi(sa) : 2, b_sl = sl ? (atoi(sl) > 0) : 1;
       uint32_t k = (h > 0 ? (uint32_t)(h & 0xff) : 0u)
          | ((uint32_t)v << 8)
          | ((uint32_t)b_fn << 9)

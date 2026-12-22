@@ -975,7 +975,7 @@ subwarp_shfl_mode(void)
    static int v = -1;
    if (v < 0) {
       const char *e = getenv("IR3_X_SUBWARP_SHFL");
-      v = e ? atoi(e) : 0;
+      v = e ? atoi(e) : 1;
    }
    return v;
 }
@@ -1306,7 +1306,7 @@ shfl_lds_enabled(void)
    static int v = -1;
    if (v < 0) {
       const char *e = getenv("IR3_X_SHFL_LDS");
-      v = e && atoi(e) > 0;
+      v = e ? (atoi(e) > 0) : 1;
    }
    return v;
 }

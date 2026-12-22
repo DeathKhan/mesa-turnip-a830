@@ -315,7 +315,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
    static int no_txs = -1;
    if (no_txs < 0) {
       const char *e = getenv("IR3_X_NO_TXS_PREAMBLE");
-      no_txs = e && atoi(e) > 0;
+      no_txs = e ? (atoi(e) > 0) : 1;
    }
    if (no_txs) {
       bool has_txs = false;
