@@ -9196,15 +9196,33 @@ tu_x_emit_ubo_state(struct tu_cmd_buffer *cmd, bool native)
       &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
    if (!native)
       tu_x_seed_ubos(cmd);
+   const bool delta_ok =
+      !native && TU_DEBUG(SYSMEM) && ds->x_emitted_valid && !ds->x_ubo_lost &&
+      !(cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_DRAW_STATE));
+   uint32_t emit_mask[3] = {};
    uint32_t ubo_dwords = 0;
    for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++) {
       uint32_t m = ds->x_native_ubo_mask[n];
+      if (delta_ok) {
+         uint32_t dm = 0;
+         uint32_t tm = m;
+         while (tm) {
+            unsigned j = u_bit_scan(&tm);
+            if (!(ds->x_emitted_ubo_mask[n] & (1u << j)) ||
+                ds->x_emitted_ubo[n][j] != ds->x_native_ubo[n][j])
+               dm |= 1u << j;
+         }
+         m = dm;
+      }
+      emit_mask[n] = m;
       if (!m)
          continue;
       /* Each contiguous run of k slots emits one CP_LOAD_STATE6 (4 + 2*k dwords). */
       uint32_t runs = util_bitcount(m & ~(m << 1));
       ubo_dwords += 4 * runs + 2 * util_bitcount(m);
    }
+   if (delta_ok && !ubo_dwords)
+      return true;
    const uint32_t size = ubo_dwords +
                         (native ? 4 * ds->x_native_max_vbs + 3 : 0);
    struct tu_draw_state state = {};
@@ -9216,7 +9234,7 @@ tu_x_emit_ubo_state(struct tu_cmd_buffer *cmd, bool native)
          return false;
       }
       for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++) {
-         uint32_t m = ds->x_native_ubo_mask[n];
+         uint32_t m = emit_mask[n];
          if (!m)
             continue;
          const mesa_shader_stage stage = x_ubo_stages[n];
@@ -9250,6 +9268,30 @@ tu_x_emit_ubo_state(struct tu_cmd_buffer *cmd, bool native)
             A6XX_VFD_INSTANCE_START_OFFSET(ds->x_native_first_instance));
       }
       state = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+   }
+   if (!native) {
+      if (!delta_ok) {
+         for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++) {
+            ds->x_emitted_ubo_mask[n] = ds->x_native_ubo_mask[n];
+            uint32_t tm = ds->x_native_ubo_mask[n];
+            while (tm) {
+               unsigned j = u_bit_scan(&tm);
+               ds->x_emitted_ubo[n][j] = ds->x_native_ubo[n][j];
+            }
+         }
+         ds->x_emitted_valid = true;
+      } else {
+         for (unsigned n = 0; n < ARRAY_SIZE(x_ubo_stages); n++) {
+            uint32_t tm = emit_mask[n];
+            ds->x_emitted_ubo_mask[n] |= tm;
+            while (tm) {
+               unsigned j = u_bit_scan(&tm);
+               ds->x_emitted_ubo[n][j] = ds->x_native_ubo[n][j];
+            }
+         }
+      }
+   } else {
+      ds->x_emitted_valid = false;
    }
    cmd->state.x_ubo_state = state;
    tu_cs_emit_pkt7(&cmd->draw_cs, CP_SET_DRAW_STATE, 3);

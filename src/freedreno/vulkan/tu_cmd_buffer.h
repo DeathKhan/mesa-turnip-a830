@@ -86,6 +86,9 @@ struct tu_descriptor_state
    bool x_native_valid;
    uint32_t x_native_ubo_mask[3];
    uint64_t x_native_ubo[3][TU_X_UBO_SLOTS];
+   bool x_emitted_valid;
+   uint32_t x_emitted_ubo_mask[3];
+   uint64_t x_emitted_ubo[3][TU_X_UBO_SLOTS];
    struct {
       uint64_t base;
       uint32_t size;
