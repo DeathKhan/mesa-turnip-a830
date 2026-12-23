@@ -4434,6 +4434,120 @@ ir3_bp_can_build_hi16(struct ir3_bp_lane b2, struct ir3_bp_lane b3,
    return false;
 }
 
+
+static bool
+ir3_nir_fs_fp16_promote(nir_shader *s)
+{
+   if (s->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   unsigned f32_alu = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->def.bit_size == 32)
+            f32_alu++;
+      }
+   }
+   /* Only target heavy fragment shaders where register pressure caps occupancy. */
+   if (f32_alu < 1800)
+      return false;
+
+   /* Mark SSA defs that feed sensitive ops (tex coords, depth, global/ssbo, int/cmp). */
+   BITSET_WORD *sensitive = rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc));
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            for (unsigned i = 0; i < tex->num_srcs; i++)
+               BITSET_SET(sensitive, tex->src[i].src.ssa->index);
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool is_color_out = false;
+            if (intr->intrinsic == nir_intrinsic_store_output ||
+                intr->intrinsic == nir_intrinsic_store_deref) {
+               if (intr->intrinsic == nir_intrinsic_store_output) {
+                  int loc = nir_intrinsic_io_semantics(intr).location;
+                  if (loc >= FRAG_RESULT_DATA0 && loc <= FRAG_RESULT_DATA7)
+                     is_color_out = true;
+               }
+            }
+            if (!is_color_out) {
+               unsigned nsrc = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+               for (unsigned i = 0; i < nsrc; i++)
+                  BITSET_SET(sensitive, intr->src[i].ssa->index);
+            }
+         } else if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            switch (alu->op) {
+            case nir_op_fadd: case nir_op_fmul: case nir_op_ffma:
+            case nir_op_fmin: case nir_op_fmax: case nir_op_fsat:
+            case nir_op_flrp: case nir_op_fneg: case nir_op_fabs:
+            case nir_op_fsub: case nir_op_fdot2: case nir_op_fdot3:
+            case nir_op_fdot4: case nir_op_fcsel:
+            case nir_op_mov: case nir_op_vec2: case nir_op_vec3: case nir_op_vec4:
+               break;
+            default:
+               for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+                  BITSET_SET(sensitive, alu->src[i].src.ssa->index);
+               break;
+            }
+         }
+      }
+   }
+
+   /* Propagate sensitivity backward 4 hops so tex-coord / address math stays fp32. */
+   for (int iter = 0; iter < 4; iter++) {
+      nir_foreach_block_reverse(block, impl) {
+         nir_foreach_instr_reverse(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!BITSET_TEST(sensitive, alu->def.index))
+               continue;
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+               BITSET_SET(sensitive, alu->src[i].src.ssa->index);
+         }
+      }
+   }
+
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.bit_size != 32 || BITSET_TEST(sensitive, alu->def.index))
+            continue;
+         switch (alu->op) {
+         case nir_op_fadd: case nir_op_fmul: case nir_op_ffma:
+         case nir_op_fmin: case nir_op_fmax: case nir_op_fsat:
+         case nir_op_flrp: case nir_op_fneg: case nir_op_fabs:
+         case nir_op_fsub:
+            break;
+         default:
+            continue;
+         }
+         b.cursor = nir_before_instr(instr);
+         unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         nir_def *srcs[4];
+         for (unsigned i = 0; i < nsrc; i++) {
+            nir_def *v = nir_ssa_for_alu_src(&b, alu, i);
+            srcs[i] = nir_f2f16(&b, v);
+         }
+         nir_def *res16 = nir_build_alu_src_arr(&b, alu->op, srcs);
+         nir_def *res32 = nir_f2f32(&b, res16);
+         nir_def_rewrite_uses(&alu->def, res32);
+         nir_instr_remove(instr);
+         progress = true;
+      }
+   }
+   ralloc_free(sensitive);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 static bool
 ir3_nir_opt_byte_repack(nir_shader *s)
 {
@@ -5163,6 +5277,10 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
 
    const int x_ftz_elide = 1;
    if (x_ftz_elide > 0 && OPT(s, ir3_nir_elide_ftz_guards, x_ftz_elide))
+      ir3_optimize_loop(so->compiler, &optimize_options, s);
+
+   if (so->compiler->gen >= 6 && !(ir3_shader_debug & IR3_DBG_NOFP16) &&
+       OPT(s, ir3_nir_fs_fp16_promote))
       ir3_optimize_loop(so->compiler, &optimize_options, s);
 
    const int x_byte_repack = 1;
